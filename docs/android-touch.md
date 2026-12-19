@@ -66,8 +66,9 @@ it). So two gestures stand in for the mouse:
   text field that tool's or field's own step.
 
 A tap counts when every finger lifts within 0.4 s of the first landing and none slides more than
-16 points; a slide is a pan or a pinch, as before. The first finger of a two-finger tap doesn't
-click where it is, so the Line tool gets no stray point.
+16 points; a slide is a pan or a pinch, as before. Fingers land a moment apart, so a lone finger's
+press waits 0.1 s for a second one: the first finger of a two-finger tap never reaches a tool,
+which gets no stray point or shape. A one-finger tap is as quick as before.
 
 | Two fingers on a face: its menu | In the Line tool: the chain ends |
 |---|---|
@@ -224,6 +225,11 @@ place its first corner) takes a hardware keyboard's typing at once, but the on-s
 waits until you tap the field (since 0.42.0a, [#6](https://github.com/deveshrai/Solidcraft-Android-Port/issues/6)).
 Once it is up it stays up as Tab moves to the next box; if you hid it with its ⌄ key, tap the
 field again to bring it back.
+
+A value box tapped with a finger (a dialog's distance, a rectangle's width as you draw it) gets
+the number pad under it instead: digits, brackets, + − × ÷, mm, in and deg, Clear, Enter, and
+Keyboard for the on-screen keyboard. A sketch tool's boxes stay put under a finger, so you can tap them while drawing (since
+0.67.1c, [#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17)).
 
 ![Typing on the on-screen keyboard](screenshots/android/12-on-screen-keyboard.jpg)
 

@@ -5,6 +5,10 @@ until the next upstream release (0.24.0a, then 0.24.0b…). APKs:
 [releases](https://github.com/deveshrai/Solidcraft-Android-Port/releases). What is still wrong or
 missing: [android-known-issues.md](android-known-issues.md).
 
+- [0.68.0b](#0680b): a quick finger tap on a ribbon group's name opens its list again ([#20](https://github.com/deveshrai/Solidcraft-Android-Port/issues/20))
+- [0.68.0a](#0680a): upstream 0.68.0 (Forms, Parting Draft, reference images in the view); with a finger, Enter on the number pad moves to the next empty value box ([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17))
+- [0.67.1c](#0671c): a finger can tap a sketch tool's value box, and it gets the number pad ([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17))
+- [0.67.1b](#0671b): a two-finger tap no longer draws a stray shape in a tool when the fingers land a moment apart ([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17))
 - [0.67.1a](#0671a): upstream 0.65.0 to 0.67.1 (Living Hinge, faster kernel work on every core, Split Body keeps one piece); a two-finger tap right-clicks and a three-finger tap undoes (#13, #14, #18)
 - [0.64.0a](#0640a): upstream 0.64.0 (center lines in drawings, welds over gaps and holes, Onshape assemblies from STEP); a hovering pen highlights and its button works above the screen; the OPPO pen's button (#12)
 - [0.63.0a](#0630a): upstream 0.60.1 to 0.63.0 (parts lists in drawings, fast big assemblies, fillets that keep the edge); a pen's barrel button opens the menu and the pen wheel (#5, #12)
@@ -34,6 +38,68 @@ missing: [android-known-issues.md](android-known-issues.md).
 - [0.23.0a](#0230a): gears, upstream 0.23.0
 - [0.22.0a](#0220a): helical B-rep threads, upstream 0.22.0
 - [0.21.0a](#0210a): the first lettered release, upstream 0.21.0
+
+## 0.68.0b
+
+**A quick finger tap on a ribbon group's name opens its list** ([#20](https://github.com/deveshrai/Solidcraft-Android-Port/issues/20)). Since 0.67.1b a lone
+finger's press waits for the finger to lift (so a two-finger tap draws nothing stray), and a tap
+shorter than that wait reached the app as a press, a release and the pointer's going all at once,
+so the group's name (Create, Modify…) missed the click and its list didn't open. A slower tap and
+the arrow above the name worked, which is why it happened only sometimes. Now the release comes a
+moment after the press.
+
+Designs are format 96, as in 0.68.0a.
+
+Tested: [android-0680b-test.md](android-0680b-test.md), on a Pixel 9 with a virtual touchscreen.
+
+## 0.68.0a
+
+**Upstream 0.68.0**: everything in upstream's
+[release notes](https://github.com/tangency-labs/solidcraft/releases/tag/v0.68.0). Forms, its
+freeform modelling, is a mode of its own, like Sketch, with Insert Edge, frozen points, Smooth and
+Even out; Parting Draft drafts every wall away from a parting plane in one step; a reference image
+is moved, scaled and calibrated in the view; an earlier sketch is edited with later features shown;
+many fillet and chamfer fixes, and faster shells, welds and cuts. Upstream's desktop app now takes
+its pen input through the web's hook (Pencil mode, pen button jobs); the Android app keeps its own,
+so pens behave as in 0.67.1c.
+
+**With a finger, Enter on the number pad moves to the next empty value box**
+([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17)). Enter places a shape with
+the pointer for the values not typed, and a lifted finger leaves none: a rectangle with only its
+width typed came out flat and was refused ("the corners must differ in x and y"). Now, with a
+finger, Enter in the width box moves to the height box, as Tab does on a keyboard, and the pad
+follows; Enter there places the rectangle. A mouse, a pen and a keyboard's Enter are as before.
+
+Designs saved by 0.68.0a are format 96, as upstream 0.68.0's, and don't open in earlier port
+releases.
+
+Tested: [android-0680a-test.md](android-0680a-test.md), on a Pixel 9 with real fingers: the Enter
+fix, and three-finger undo.
+
+## 0.67.1c
+
+**A finger can tap a sketch tool's value box** ([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17)). While a rectangle, a line or another
+shape is drawn, its value boxes (a rectangle's width and height) ride beside the corner being
+placed, and keep clear of the pointer so they never cover what it points at. A finger has no
+hover: it is the pointer only while it touches, so a finger landing on a box moved the box away,
+and the tap moved the corner instead. Now the boxes stay put under a finger (a mouse and a pen are
+kept clear of as before), the tapped box takes the value, and it brings up the number pad a
+dialog's value field has, with Keyboard on it for the system keyboard.
+
+Tested: [android-0671c-test.md](android-0671c-test.md).
+
+## 0.67.1b
+
+**A two-finger tap no longer draws in a tool** ([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17)). Real fingers land up to tens of
+milliseconds apart (up to 66 ms on a Galaxy Z Fold), and in 0.67.1a the first finger's press
+reached the tool before the second finger landed. Moving the pointer to the second finger then
+made that press a press-and-drag, which the Rectangle, Circle and Polygon tools take as a shape, and
+a two-finger tap could leave a stray rectangle or corner. Now a lone finger's press waits 0.1 s: a
+second finger landing meanwhile drops it, and the tool sees only the right-click. A one-finger tap
+is as quick as before (its press and release reach the app together when it lifts); a finger held
+still, or a one-finger drag, has its press 0.1 s later, where it landed.
+
+Tested: [android-0671b-test.md](android-0671b-test.md).
 
 ## 0.67.1a
 
