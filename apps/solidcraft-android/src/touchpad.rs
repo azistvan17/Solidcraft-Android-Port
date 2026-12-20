@@ -22,8 +22,8 @@
 //! first finger) and put mouse events at the cursor in their place, before the app sees the
 //! frame (`Shell::raw_input_hook`). The caller also drops the islands' fingers from the raw
 //! pointer stream and spoils the multi-finger tap tracker, so an island gesture never also pans
-//! the view, right-clicks where the fingers are, or undoes. Latched modifiers are OR-ed into
-//! the frame's modifiers by the caller, so the app reads them as held keys.
+//! the view, right-clicks where the fingers are, or undoes. Latched modifiers go out as
+//! `Event::ModifiersChanged`, so the app reads them as held keys for the whole frame.
 
 use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, Stroke, TouchId, TouchPhase, Vec2};
 
@@ -126,6 +126,9 @@ pub struct Touchpad {
     /// Latched modifiers; they go off with the pad.
     ctrl: bool,
     shift: bool,
+    /// The modifiers last sent as `Event::ModifiersChanged`, so unlatching sends the clearing
+    /// event egui needs (its frame modifiers otherwise persist across frames).
+    frame_mods: Modifiers,
     /// The pad island's size as a share of the screen; kept across toggles.
     pad_height: f32,
     pad_width: f32,
@@ -166,6 +169,7 @@ impl Default for Touchpad {
             last_grip_tap: None,
             ctrl: false,
             shift: false,
+            frame_mods: Modifiers::NONE,
             pad_height: PAD_HEIGHT,
             pad_width: PAD_WIDTH,
             btn_pos: None,
@@ -300,7 +304,9 @@ impl Touchpad {
         None
     }
 
-    /// The latched modifiers, for the caller to OR into the frame's modifiers.
+    /// The latched modifiers; [`Touchpad::process`] sends them as `Event::ModifiersChanged`
+    /// (egui 0.37's `RawInput` has no modifiers field to set) and they ride on every
+    /// synthesized button and wheel event.
     pub fn modifiers(&self) -> Modifiers {
         if !self.enabled {
             return Modifiers::NONE;
@@ -370,6 +376,17 @@ impl Touchpad {
                 Event::PointerButton { button: PointerButton::Primary, .. } if self.pointer_is_ours() => {}
                 _ => out.push(event),
             }
+        }
+        // Latched CTRL/SHIFT read as held keys for the whole frame, so selection clicks and
+        // drags at the cursor add/toggle as a keyboard's would: egui takes its frame modifiers
+        // from `ModifiersChanged` (and keeps them until the next one), so send the latched set
+        // every frame it is held, and one clearing event when it lets go. Last in the batch, so
+        // a real keyboard's event this frame does not override the latch; with nothing latched
+        // and nothing to clear, send nothing and leave a real keyboard alone.
+        let mods = self.modifiers();
+        if mods != Modifiers::NONE || self.frame_mods != Modifiers::NONE {
+            out.push(Event::ModifiersChanged(mods));
+            self.frame_mods = mods;
         }
         *events = out;
         !self.fingers.is_empty()
@@ -982,10 +999,10 @@ mod tests {
     fn ctrl_latches_and_goes_off_with_the_pad() {
         let mut pad = on();
         let ctrl_at = row(&pad, Role::Ctrl);
+        let mods = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
         let mut events = vec![touch(1, TouchPhase::Start, ctrl_at), touch(1, TouchPhase::End, ctrl_at)];
         pad.process(&mut events, SCREEN, 1.0);
-        assert!(events.is_empty(), "the button island's touches are eaten: {events:?}");
-        let mods = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        assert_eq!(events, vec![Event::ModifiersChanged(mods)], "the touches are eaten, the latch goes out");
         assert_eq!(pad.modifiers(), mods);
         let mut events = down(2, PAD);
         pad.process(&mut events, SCREEN, 1.2);
@@ -997,11 +1014,19 @@ mod tests {
             vec![
                 Event::PointerMoved(cursor),
                 button(cursor, PointerButton::Primary, true, mods),
-                button(cursor, PointerButton::Primary, false, mods)
+                button(cursor, PointerButton::Primary, false, mods),
+                Event::ModifiersChanged(mods)
             ]
         );
         pad.set_enabled(false);
         assert_eq!(pad.modifiers(), Modifiers::NONE);
+        // The next frame clears egui's frame modifiers, and the one after sends nothing.
+        let mut events = Vec::new();
+        pad.process(&mut events, SCREEN, 1.4);
+        assert!(events.contains(&Event::ModifiersChanged(Modifiers::NONE)), "{events:?}");
+        let mut events = Vec::new();
+        pad.process(&mut events, SCREEN, 1.5);
+        assert!(!events.iter().any(|e| matches!(e, Event::ModifiersChanged(_))), "{events:?}");
     }
 
     /// The resize handles clamp to their ranges, and the width cap keeps the islands' gaps.
