@@ -1,0 +1,51 @@
+name: Release touchpad v3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK artifact from build #17
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17392057791
+          run-id: 50686407318
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: apk
+
+      - name: Rename APK
+        run: |
+          ls -la apk
+          APK=$(find apk -name '*.apk' | head -n 1)
+          echo "Found: $APK"
+          cp "$APK" solidcraft-touchpad-v3-0.68.0b.apk
+          ls -la solidcraft-touchpad-v3-0.68.0b.apk
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: touchpad-v3
+          name: Touchpad v3 (fork, 0.68.0b base)
+          body: |
+            On-screen touchpad mode for finger-only CAD on foldables and tablets, built on the 0.68.0b base. Purpose-built for foldable phones used fully open; half-open laptop mode included as a manual toggle. Recommended Interface scale: 65%.
+
+            New in v3:
+            - Settings persist across restarts: pad size, button/macro island positions, sensitivity, hint state
+            - Macro island: UNDO / REDO / ESC / DEL by default, long-press a slot to cycle 13 commands, movable and dockable
+            - Pie menu: hold JOBB for 0.45 s (ISMÉT, DEL, MÉRET, TRIM, UNDO, ESC, KERES in the centre); JOBB tap is still right-click
+            - Cursor acceleration curve: fine steps when slow, larger when fast, scaled by the sensitivity setting
+            - Haptics on tap, latch, docking and pie
+            - Laptop mode: manual LAPTOP toggle, model on the top half, pad on the bottom half with hinge line and adjustable split (35-65%)
+
+            From v2:
+            - Two floating islands: a resizable touchpad (height 25-65%, width 35-100%) and a separate movable, edge-dockable button island (BAL/JOBB mouse buttons, latching CTRL/SHIFT)
+            - Tap = click at cursor, slide = cursor, double-tap-drag or hold BAL + slide = drag / box selection, two-finger tap = right-click, two-finger slide = zoom
+            - Hideable mouse-sensitivity setting (0.7x-2.4x), closable hints
+
+            Unofficial fork build, debug APK, arm64. Tested on Honor Magic V5. Upstream: deveshrai/Solidcraft-Android-Port.
+          files: solidcraft-touchpad-v3-0.68.0b.apk
