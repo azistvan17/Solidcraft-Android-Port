@@ -229,9 +229,6 @@ mod android {
                 self.pointers.spoil_taps();
                 ctx.request_repaint();
             }
-            // The touchpad's latched CTRL/SHIFT read as held keys for the whole frame, so
-            // selection clicks and drags at its cursor add/toggle as a keyboard's would.
-            raw.modifiers |= self.touchpad.modifiers();
             // The desktop's hook, not the web's: the web's takes a pen's touches out of egui's
             // input (a browser also sends the pen as a mouse), and here the touches are all egui
             // has of the pen; kept, a pen still turns the view as a finger does.
