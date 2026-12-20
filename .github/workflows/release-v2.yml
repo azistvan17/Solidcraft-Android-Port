@@ -1,0 +1,43 @@
+name: Release touchpad v2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK artifact from build #14
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17345682469
+          run-id: 50572863987
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: apk
+
+      - name: Rename APK
+        run: |
+          ls -la apk
+          APK=$(find apk -name '*.apk' | head -n 1)
+          echo "Found: $APK"
+          cp "$APK" solidcraft-touchpad-v2-0.68.0b.apk
+          ls -la solidcraft-touchpad-v2-0.68.0b.apk
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: touchpad-v2
+          name: Touchpad v2 (fork, 0.68.0b base)
+          body: |
+            On-screen touchpad mode for finger-only CAD on foldables and tablets, built on the 0.68.0b base.
+
+            - Two floating islands: a resizable touchpad (height 25-65%, width 35-100%) and a separate movable, edge-dockable button island (BAL/JOBB mouse buttons, latching CTRL/SHIFT)
+            - Tap = click at cursor, slide = cursor, double-tap-drag or hold BAL + slide = drag / box selection, two-finger tap = right-click, two-finger slide = zoom
+            - Hideable mouse-sensitivity setting (0.7x-2.4x), closable hints
+            - Size, button-island position and sensitivity persist within the session
+
+            Unofficial fork build, debug APK, arm64. Tested on Honor Magic V5. Upstream: deveshrai/Solidcraft-Android-Port.
+          files: solidcraft-touchpad-v2-0.68.0b.apk
