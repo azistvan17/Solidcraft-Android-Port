@@ -81,7 +81,7 @@ mod android {
         keyboard: crate::keyboard::KeyboardGate,
         /// The window's pointer events with their source (a pen as a pen), for the next frame.
         pointers: crate::pointers::AndroidPointers,
-        /// The on-screen touchpad: the bottom of the screen moves a cursor (fork feature, #17).
+        /// The on-screen touchpad: islands over the model move a cursor (fork feature, #17).
         touchpad: crate::touchpad::Touchpad,
         /// When the shell started, the touchpad gestures' clock.
         boot: std::time::Instant,
@@ -229,6 +229,12 @@ mod android {
                 self.pointers.spoil_taps();
                 ctx.request_repaint();
             }
+            // The touchpad's vibrations (tap, latch, dock, pie), played by the activity.
+            for haptic in self.touchpad.take_haptics() {
+                if let Some(d) = &self.documents {
+                    d.borrow().vibrate(haptic.millis());
+                }
+            }
             // The desktop's hook, not the web's: the web's takes a pen's touches out of egui's
             // input (a browser also sends the pen as a mouse), and here the touches are all egui
             // has of the pen; kept, a pen still turns the view as a finger does.
@@ -281,6 +287,7 @@ mod android {
         }
         fn save(&mut self, storage: &mut dyn eframe::Storage) {
             storage.set_string(solidcraft_ui_egui::prefs::STORAGE_KEY, self.app.prefs());
+            storage.set_string(crate::touchpad::STORAGE_KEY, self.touchpad.settings());
             if let Some(mcp) = McpHost::stored(&self.app) {
                 storage.set_string(crate::mcp_host::STORAGE_KEY, mcp);
             }
@@ -435,6 +442,13 @@ mod android {
                     app.set_status("The last launch could not start its graphics, so this one uses OpenGL ES.", false);
                 }
                 let pixels_per_point = cc.egui_ctx.pixels_per_point();
+                // The touchpad's settings (pad size, gain, the islands' places, macro slots,
+                // dismissed hint, laptop layout) from the last run, restored before the first
+                // frame; a missing or unreadable string leaves the defaults.
+                let mut touchpad = crate::touchpad::Touchpad::default();
+                if let Some(stored) = cc.storage.and_then(|s| s.get_string(crate::touchpad::STORAGE_KEY)) {
+                    touchpad.restore_settings(&stored);
+                }
                 Ok(Box::new(Shell {
                     app,
                     frames: 0,
@@ -444,7 +458,7 @@ mod android {
                     mcp,
                     keyboard: Default::default(),
                     pointers: Default::default(),
-                    touchpad: Default::default(),
+                    touchpad,
                     boot: std::time::Instant::now(),
                     pixels_per_point,
                     started,
