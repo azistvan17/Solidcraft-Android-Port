@@ -29,25 +29,28 @@
 //!   at the cursor, so the view zooms;
 //! - the pad island resizes by its top and left handles; the button island moves by its BUTTONS
 //!   grip and docks to the screen edges (double-tap the grip to put it back beside the pad);
-//! - a third island, MACRO, holds four macro buttons (UNDO, REDO, ESC, DEL to start): a tap
-//!   sends the macro's key chord, a long press cycles the slot through the catalogue, the ×
-//!   hides the island and the MACRO chip above the pad brings it back; it moves and docks by
-//!   its grip like the button island. The MACRO chip opens and closes it as a board
-//!   docked fixed to the side chosen in the settings panel (double-tapping its grip
-//!   floats it again);
-//! - the SETTINGS chip opens the touchpad's own settings panel: sensitivity, pad-size presets,
-//!   the macro slots (tap to cycle, the discoverable twin of the long press), the macro
-//!   profile, the macro board's dock, laptop mode, haptics, the magnifier and the hint,
-//!   all persisted. Two macro profiles, model and sketch, switch automatically with the
-//!   app's mode on Auto (the grip names the active one);
+//! - a third island, MACRO, compact (176 wide, three-column grid, twelve slots,
+//!   three rows showing and expandable to four): a tap fires the slot (a chord, or
+//!   an app command), a long press opens the command picker for that slot — every
+//!   chord and every app command, searchable — the footer's Commands runs one
+//!   outright, Flip swaps the macro and button islands' sides and Attach locks
+//!   them together (only explicitly; proximity never attaches, and islands never
+//!   overlap). Docked to a side it still slides up and down; dragging well inward
+//!   undocks it. Two macro profiles, model and sketch, switch automatically with
+//!   the app's mode on Auto (the grip names the active one);
+//! - the settings button on the pad's edge opens Preferences, where the touchpad
+//!   settings live (Pen & Touch: opacity 20-100%, sensitivity, pad size, magnifier,
+//!   haptics, laptop, profile, macro dock) — no separate mod menu. Island colours
+//!   follow the UI theme, faded by the opacity setting;
 //! - while a pad finger is down, a magnifier bubble above the cursor shows the canvas
 //!   around it at twice size (a throttled screenshot crop, a frame or two behind), kept
 //!   below the toolbar and inside the canvas, flipping under the cursor near the top.
 //!   Pad touch only, never a direct touch on the model, and only once the pad finger
 //!   has stayed within 1 cm for the magnifier delay (0.5 s by default, adjustable in
-//!   the settings panel), so a quick pad slide does not flash it; leaving the 1 cm
-//!   circle before the delay is up restarts the circle where the finger is, and once
-//!   the bubble is up it stays until the pad finger lifts;
+//!   Preferences), so a quick pad slide does not flash it; leaving the 1 cm
+//!   circle before the delay is up restarts the circle where the finger is. Once the
+//!   bubble is up, moving the cursor more than 10 mm from where it settled takes it
+//!   down again, until the finger settles within a fresh 1 cm circle for the delay;
 //! - the cursor accelerates like a real touchpad's: slow slides move it finely, fast slides
 //!   throw it further, and the sensitivity setting scales the whole curve;
 //! - taps, latches, docking and the pie ask the host for a short vibration ([`Haptic`]);
@@ -114,9 +117,17 @@ const DRAG_SLOP: f32 = 10.0;
 const TOGGLE: Vec2 = Vec2::new(72.0, 56.0);
 /// The sensitivity chip's size, above the pad's top-left corner.
 const CHIP: Vec2 = Vec2::new(84.0, 34.0);
-/// The macro island: its width and its rows' heights (grip, then four macro buttons).
-const MAC_W: f32 = 88.0;
+/// The macro island, compact as approved in the v3.3 simulation: 176 points wide,
+/// a header, a three-column grid of twelve slots (three rows showing, expandable to
+/// four), and a footer with Commands / Flip / Attach.
+const MAC_W: f32 = 176.0;
 const MAC_H: f32 = 44.0;
+const MAC_HEADER: f32 = 36.0;
+const MAC_FOOTER: f32 = 36.0;
+const MAC_COLS: usize = 3;
+const MAC_SLOTS: usize = 12;
+/// The islands' opacity range (Preferences slider, 20-100%).
+const OPACITY_RANGE: (f32, f32) = (0.2, 1.0);
 /// Holding RIGHT (or a finger on the model) still this long, in seconds, opens the
 /// pie: a normal long press, not adjustable. Holding a macro this long cycles it.
 const PIE_HOLD: f64 = 0.45;
@@ -134,10 +145,12 @@ const MACRO_HOLD: f64 = 0.55;
 /// drift still lands on the same button, and it matches the pie's centre dead zone, so a
 /// drifted finger does not steer the pie the moment it opens.
 const HOLD_SLOP: f32 = 28.0;
-/// The magnifier's circle, in centimetres of pad-finger travel: István's rule is
-/// that the bubble appears only if the finger has not moved more than 1 cm within
-/// the magnifier delay after touching the pad (leaving the circle restarts it where
-/// the finger is). Converted to points by the host's points-per-centimetre (see
+/// The magnifier's circle, in centimetres: István's rule is that the bubble
+/// appears only if the pad finger has not moved more than 1 cm within the
+/// magnifier delay after touching the pad (leaving the circle restarts it where
+/// the finger is), and once up it goes down again if the cursor moves more than
+/// 10 mm from where it settled, until the finger settles anew. Converted to
+/// points by the host's points-per-centimetre (see
 /// [`Touchpad::set_canvas`]). This rule is the magnifier's alone: the pie opens on
 /// a normal long press ( [`PIE_HOLD`], [`HOLD_SLOP`] drift), on the model or on
 /// RIGHT, never from a pad slide.
@@ -201,8 +214,58 @@ fn macro_def(index: u8) -> (&'static str, egui::Key, Modifiers) {
     }
 }
 
-/// How many macros the catalogue holds; a slot cycles through all of them.
+/// How many chord macros the catalogue holds; the command picker lists these plus
+/// every app command the host supplies.
 const MACRO_COUNT: u8 = 13;
+
+/// What one macro slot holds: a chord from the catalogue above, or an app command
+/// by id (chosen in the command picker, run through the host).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum MacroSlot {
+    Chord(u8),
+    Command(String),
+}
+
+impl MacroSlot {
+    fn encode(&self) -> String {
+        match self {
+            MacroSlot::Chord(index) => format!("c{}", index % MACRO_COUNT),
+            MacroSlot::Command(id) => format!("cmd:{id}"),
+        }
+    }
+    fn decode(text: &str) -> Option<MacroSlot> {
+        let text = text.trim();
+        if let Some(id) = text.strip_prefix("cmd:") {
+            let id = id.trim();
+            // Command ids are dotted words; anything else is not one.
+            if !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+                return Some(MacroSlot::Command(id.to_string()));
+            }
+            return None;
+        }
+        // v2 stored bare catalogue indices.
+        let index = text.strip_prefix('c').unwrap_or(text).parse::<u8>().ok()?;
+        Some(MacroSlot::Chord(index % MACRO_COUNT))
+    }
+}
+
+/// One app command the host offers the picker: its id (what runs), its label, and
+/// the group (toolbar tab/panel) it is listed under.
+#[derive(Clone, Debug)]
+pub struct PickerCommand {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+}
+
+/// The command picker while it is open: assigning a macro slot, or running a
+/// command outright (the footer's Commands button), with its search filter and
+/// how far the list is scrolled, in rows.
+struct Picker {
+    slot: Option<u8>,
+    filter: String,
+    scroll: f32,
+}
 
 /// What a pie slice does: a macro's chord, or the sticky multi-select toggle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -259,6 +322,17 @@ enum Role {
     MacroGrip,
     Macro(u8),
     MacroClose,
+    MacroExpand,
+    MacroCmds,
+    MacroFlip,
+    MacroAttach,
+    /// The settings button on the pad's edge: opens Preferences (Ctrl+Comma).
+    SettingsEdge,
+    /// The command picker's close, its list (drag to scroll), and one row by
+    /// index into the filtered entries.
+    PickerClose,
+    PickerList,
+    PickerItem(u16),
     MacroChip,
     LaptopChip,
     ResizeHeight,
@@ -267,11 +341,6 @@ enum Role {
     SensChip,
     SensSlider,
     HintClose,
-    /// The SETTINGS chip, the settings panel's × (and any tap outside the panel), and one of
-    /// the panel's buttons by index.
-    SettingsChip,
-    SettingsClose,
-    Setting(u8),
     /// A finger held still on the model itself, its press held back while the gesture
     /// decides between the app's own touch (tap, drag, a second finger) and the pie.
     Canvas,
@@ -295,6 +364,12 @@ struct Finger {
     since: f64,
     /// A macro finger that already cycled its slot this hold, so it does not fire on lift.
     cycled: bool,
+}
+
+/// A profile's twelve starting slots: model first, sketch second.
+fn default_slots(profile: usize) -> Vec<MacroSlot> {
+    let indices: [u8; MAC_SLOTS] = if profile == 1 { [9, 10, 11, 5, 6, 2, 0, 1, 7, 8, 3, 12] } else { [0, 1, 2, 3, 5, 6, 7, 8, 12, 4, 9, 10] };
+    indices.into_iter().map(MacroSlot::Chord).collect()
 }
 
 /// The touchpad's state between frames.
@@ -336,12 +411,16 @@ pub struct Touchpad {
     /// points-per-centimetre, never tighter than the islands' [`HOLD_SLOP`].
     magnifier_slop: f32,
     /// How long a pad finger must stay inside that circle before the magnifier
-    /// bubble appears, in seconds; the settings panel adjusts it and it persists.
+    /// bubble appears, in seconds; Preferences adjusts it and it persists.
     magnifier_delay: f64,
-    /// The magnifier's current circle (where it started, when) and whether the
-    /// bubble is up: pad touch only, and once up it stays until the finger lifts.
+    /// The magnifier's current settle circle (where the pad finger started it,
+    /// when) and whether the bubble is up: pad touch only.
     magnifier_anchor: Option<(Pos2, f64)>,
     magnifier_shown: bool,
+    /// Where the cursor was when the bubble came up: moving it more than
+    /// [`Touchpad::magnifier_slop`] (10 mm) from there takes the bubble down
+    /// until the finger settles again.
+    magnifier_cursor: Option<Pos2>,
     /// A canvas finger's held-back events (its touch, the pointer move and press egui
     /// made of it, its moves), replayed untouched if the gesture turns out to be the
     /// app's, dropped if it becomes the pie. And whether that finger has lifted, so
@@ -372,16 +451,34 @@ pub struct Touchpad {
     macro_frac: Option<Vec2>,
     /// The macro slots per profile: model first, sketch second. The active profile
     /// follows the app's mode (a sketch being edited or not) while `profile_auto` is on.
-    macros: [[u8; 4]; 2],
+    macros: [Vec<MacroSlot>; 2],
     profile: usize,
     profile_auto: bool,
     /// The macro board's dock: floating, or fixed to a side, opened by the MACRO chip. Kept
     /// across toggles and restarts, like whether the board shows.
     macro_dock: Dock,
-    /// Vibrations on or off (the settings panel's Haptika switch); kept across restarts.
+    /// Where along its side a docked macro board sits, as a share of its travel:
+    /// docked boards still slide up and down. Kept across restarts.
+    macro_dock_y: f32,
+    /// The macro grid shows all four rows instead of three. Kept across restarts.
+    macro_expanded: bool,
+    /// This grip drag just undocked the board: its lift must not redock it.
+    just_undocked: bool,
+    /// Macro and button islands are locked together (explicit Attach only, never
+    /// by proximity): they move and dock as one, Flip swaps their sides.
+    attached: bool,
+    /// The button island sits on the macro board's right (true) or left.
+    attach_right: bool,
+    /// The islands' opacity, 0.2..=1 (Preferences slider). Kept across restarts.
+    opacity: f32,
+    /// Vibrations on or off (Preferences); kept across restarts.
     haptics_on: bool,
-    /// The touchpad settings panel is open. Not a setting itself: it always starts closed.
-    settings_open: bool,
+    /// The command picker, while open. Always starts closed.
+    picker: Option<Picker>,
+    /// Every app command the host supplied for the picker.
+    commands: Vec<PickerCommand>,
+    /// Commands a macro tap or the picker asked to run; the host drains these.
+    run_queue: Vec<String>,
     /// The cursor magnifier bubble while a pad finger is down; kept across restarts.
     magnifier_on: bool,
     /// The last screenshot the magnifier asked for, landed by its callback, and the
@@ -455,6 +552,7 @@ impl Default for Touchpad {
             magnifier_delay: MAGNIFIER_DELAY,
             magnifier_anchor: None,
             magnifier_shown: false,
+            magnifier_cursor: None,
             canvas_buffer: Vec::new(),
             canvas_lifted: false,
             canvas_down: 0,
@@ -466,12 +564,20 @@ impl Default for Touchpad {
             last_macro_grip_tap: None,
             macro_shown: true,
             macro_frac: None,
-            macros: [[0, 1, 2, 3], [9, 10, 11, 5]],
+            macros: [default_slots(0), default_slots(1)],
             profile: 0,
             profile_auto: true,
             macro_dock: Dock::Floating,
+            macro_dock_y: 1.0,
+            macro_expanded: false,
+            just_undocked: false,
+            attached: false,
+            attach_right: true,
+            opacity: 1.0,
             haptics_on: true,
-            settings_open: false,
+            picker: None,
+            commands: Vec::new(),
+            run_queue: Vec::new(),
             magnifier_on: true,
             shot: Arc::new(Mutex::new(None)),
             shot_texture: None,
@@ -500,22 +606,19 @@ impl Default for Touchpad {
 }
 
 impl Touchpad {
-    /// The settings as one short string for eframe storage, versioned so a later format can
-    /// tell itself apart: `v2;ph=0.420000;pw=0.720000;gain=1.600000;sens=0;hint=0;btn=-;
-    /// mac=1;macfrac=-;macros=0,1,2,3;lap=0;split=0.500000;dock=0;hap=1;macrosk=9,10,11,5;
-    /// prof=0;profauto=1;mag=1;magdelay=0.500000`, where `btn` and `macfrac` are the islands' travel shares
-    /// (`x,y`, each 0..=1) or `-` for their home places, `macros`/`macrosk` the model and
-    /// sketch profiles' slot indices, `dock` the macro board's side (0 floating, 1 left,
-    /// 2 right). Fields an older build never wrote keep their defaults. Whether the pad
-    /// is on, the latched
-    /// modifiers and the cursor are left out on purpose.
+    /// The settings as one short string for eframe storage, versioned: v3 adds the
+    /// twelve macro slots per profile (`c<index>` chords or `cmd:<id>` commands,
+    /// `+`-joined), opacity, attach state, the docked board's height share and the
+    /// expanded grid. v1/v2 strings still read: their four bare slot indices land in
+    /// the first four slots. Fields an older build never wrote keep their defaults.
     pub fn settings(&self) -> String {
         let share = |frac: Option<Vec2>| match frac {
             Some(frac) => format!("{:.6},{:.6}", clamped_or(frac.x, (0.0, 1.0), 0.0), clamped_or(frac.y, (0.0, 1.0), 0.0)),
             None => "-".to_string(),
         };
+        let slots = |profile: usize| self.macros[profile].iter().map(MacroSlot::encode).collect::<Vec<_>>().join("+");
         format!(
-            "v2;ph={:.6};pw={:.6};gain={:.6};sens={};hint={};btn={};mac={};macfrac={};macros={},{},{},{};lap={};split={:.6};dock={};hap={};macrosk={},{},{},{};prof={};profauto={};mag={};magdelay={:.6}",
+            "v3;ph={:.6};pw={:.6};gain={:.6};sens={};hint={};btn={};mac={};macfrac={};macros={};lap={};split={:.6};dock={};hap={};macrosk={};prof={};profauto={};mag={};magdelay={:.6};opacity={:.6};attach={};attachr={};docky={:.6};macexp={}",
             clamped_or(self.pad_height, PAD_HEIGHT_RANGE, PAD_HEIGHT),
             clamped_or(self.pad_width, PAD_WIDTH_RANGE, PAD_WIDTH),
             clamped_or(self.gain, GAIN_RANGE, DEFAULT_GAIN),
@@ -524,10 +627,7 @@ impl Touchpad {
             share(self.btn_frac),
             u8::from(self.macro_shown),
             share(self.macro_frac),
-            self.macros[0][0] % MACRO_COUNT,
-            self.macros[0][1] % MACRO_COUNT,
-            self.macros[0][2] % MACRO_COUNT,
-            self.macros[0][3] % MACRO_COUNT,
+            slots(0),
             u8::from(self.laptop),
             clamped_or(self.split, SPLIT_RANGE, SPLIT),
             match self.macro_dock {
@@ -536,37 +636,37 @@ impl Touchpad {
                 Dock::Right => 2,
             },
             u8::from(self.haptics_on),
-            self.macros[1][0] % MACRO_COUNT,
-            self.macros[1][1] % MACRO_COUNT,
-            self.macros[1][2] % MACRO_COUNT,
-            self.macros[1][3] % MACRO_COUNT,
+            slots(1),
             self.profile,
             u8::from(self.profile_auto),
             u8::from(self.magnifier_on),
             clamped_or(self.magnifier_delay as f32, MAGNIFIER_DELAY_RANGE, MAGNIFIER_DELAY as f32),
+            clamped_or(self.opacity, OPACITY_RANGE, 1.0),
+            u8::from(self.attached),
+            u8::from(self.attach_right),
+            clamped_or(self.macro_dock_y, (0.0, 1.0), 1.0),
+            u8::from(self.macro_expanded),
         )
     }
 
-    /// Read back what [`Touchpad::settings`] wrote (the v1 string an older build stored
-    /// reads too; the fields it has no words for keep their defaults). The stored string is
-    /// hostile until proven otherwise — an old version, a truncated write, a hand edit — so
-    /// every field falls back to its default on its own when it is missing or unreadable,
-    /// every number is clamped to its range, and nothing here can panic. An unknown version
-    /// is not guessed at: all defaults. Only the settings change; the pad stays off,
-    /// unlatched, cursor unplaced.
+    /// Read back what [`Touchpad::settings`] wrote (v1/v2 strings read too). The
+    /// stored string is hostile until proven otherwise, so every field falls back
+    /// to its default on its own, every number is clamped, and nothing can panic.
     pub fn restore_settings(&mut self, stored: &str) {
         let (mut pad_height, mut pad_width, mut gain) = (PAD_HEIGHT, PAD_WIDTH, DEFAULT_GAIN);
         let (mut sens_open, mut hint_dismissed, mut btn_frac) = (false, false, None);
-        let (mut macro_shown, mut macro_frac, mut macros) = (true, None, [[0, 1, 2, 3], [9, 10, 11, 5]]);
+        let (mut macro_shown, mut macro_frac) = (true, None);
+        let mut macros = [default_slots(0), default_slots(1)];
         let (mut profile, mut profile_auto) = (0usize, true);
         let mut magnifier_on = true;
         let (mut laptop, mut split) = (false, SPLIT);
         let (mut macro_dock, mut haptics_on) = (Dock::Floating, true);
         let mut magnifier_delay = MAGNIFIER_DELAY;
-        // A real settings string is well under two hundred bytes; anything far longer is not one.
-        if stored.len() <= 512 {
+        let (mut opacity, mut attached, mut attach_right) = (1.0f32, false, true);
+        let (mut macro_dock_y, mut macro_expanded) = (1.0f32, false);
+        if stored.len() <= 2048 {
             let mut fields = stored.split(';');
-            if fields.next().is_some_and(|version| matches!(version.trim(), "v1" | "v2")) {
+            if fields.next().is_some_and(|version| matches!(version.trim(), "v1" | "v2" | "v3")) {
                 for field in fields {
                     let Some((key, value)) = field.split_once('=') else { continue };
                     match key.trim() {
@@ -578,8 +678,8 @@ impl Touchpad {
                         "btn" => btn_frac = parsed_btn(value).unwrap_or(btn_frac),
                         "mac" => macro_shown = parsed_flag(value).unwrap_or(macro_shown),
                         "macfrac" => macro_frac = parsed_btn(value).unwrap_or(macro_frac),
-                        "macros" => macros[0] = parsed_macros(value).unwrap_or(macros[0]),
-                        "macrosk" => macros[1] = parsed_macros(value).unwrap_or(macros[1]),
+                        "macros" => macros[0] = parsed_slots(value, 0),
+                        "macrosk" => macros[1] = parsed_slots(value, 1),
                         "prof" => profile = if value.trim() == "1" { 1 } else { 0 },
                         "profauto" => profile_auto = parsed_flag(value).unwrap_or(profile_auto),
                         "mag" => magnifier_on = parsed_flag(value).unwrap_or(magnifier_on),
@@ -594,10 +694,12 @@ impl Touchpad {
                             }
                         }
                         "hap" => haptics_on = parsed_flag(value).unwrap_or(haptics_on),
-                        // `hold` is what the short-lived v3.2 wrote for this same
-                        // delay before István clarified it is the magnifier's, not
-                        // the pie's; read it so the stored value carries over.
                         "magdelay" | "hold" => magnifier_delay = f64::from(parsed(value, MAGNIFIER_DELAY_RANGE).unwrap_or(magnifier_delay as f32)),
+                        "opacity" => opacity = parsed(value, OPACITY_RANGE).unwrap_or(opacity),
+                        "attach" => attached = parsed_flag(value).unwrap_or(attached),
+                        "attachr" => attach_right = parsed_flag(value).unwrap_or(attach_right),
+                        "docky" => macro_dock_y = parsed(value, (0.0, 1.0)).unwrap_or(macro_dock_y),
+                        "macexp" => macro_expanded = parsed_flag(value).unwrap_or(macro_expanded),
                         _ => {}
                     }
                 }
@@ -620,6 +722,11 @@ impl Touchpad {
         self.macro_dock = macro_dock;
         self.haptics_on = haptics_on;
         self.magnifier_delay = magnifier_delay;
+        self.opacity = opacity;
+        self.attached = attached;
+        self.attach_right = attach_right;
+        self.macro_dock_y = macro_dock_y;
+        self.macro_expanded = macro_expanded;
     }
 
     /// The hinge's y in the laptop layout: the model above it, the islands below.
@@ -664,49 +771,74 @@ impl Touchpad {
         Rect::from_min_size(at.clamp(screen.min, (screen.max - size).max(screen.min)), size)
     }
 
-    /// The macro island's size.
-    fn macro_size() -> Vec2 {
-        Vec2::new(MAC_W, BTN_PAD * 2.0 + GRIP_H + MAC_H * 4.0 + BTN_GAP * 4.0)
+    /// The macro island's size: compact, three rows of slots showing (four expanded).
+    fn macro_size(&self) -> Vec2 {
+        let rows = if self.macro_expanded { 4.0 } else { 3.0 };
+        Vec2::new(MAC_W, BTN_PAD * 2.0 + MAC_HEADER + rows * MAC_H + (rows + 1.0) * BTN_GAP + MAC_FOOTER)
     }
 
-    /// The macro island's rect: where it was left, or above the button island's home; in the
-    /// laptop layout the bottom half's right column. Clamped on-screen like the button island.
+    /// The macro island's rect: where it was left, docked to a side at its stored
+    /// height (docked boards still slide up and down), or above the button island's
+    /// home. In the laptop layout the bottom half's right column. Clamped on-screen.
     fn macro_island(&self, screen: Rect) -> Rect {
-        let size = Self::macro_size();
+        let size = self.macro_size();
         if self.laptop {
             return Rect::from_min_size(egui::pos2(screen.right() - EDGE - size.x, screen.bottom() - EDGE - size.y), size);
         }
-        // Docked: fixed to its side, bottom-aligned, wherever the floating island was left.
         match self.macro_dock {
-            Dock::Left => return Rect::from_min_size(egui::pos2(screen.left() + EDGE, screen.bottom() - EDGE - size.y), size),
-            Dock::Right => return Rect::from_min_size(egui::pos2(screen.right() - EDGE - size.x, screen.bottom() - EDGE - size.y), size),
+            Dock::Left | Dock::Right => {
+                let x = if self.macro_dock == Dock::Left { screen.left() + EDGE } else { screen.right() - EDGE - size.x };
+                let travel = (screen.height() - EDGE * 2.0 - size.y).max(0.0);
+                let y = screen.top() + EDGE + clamped_or(self.macro_dock_y, (0.0, 1.0), 1.0) * travel;
+                return Rect::from_min_size(egui::pos2(x, y), size);
+            }
             Dock::Floating => {}
         }
-        // Home is above the button island's home, not wherever it was left, so moving one
-        // island never drags the other's home (or covers its grip).
         let pad = self.pad(screen);
         let btn_home = egui::pos2((pad.left() - GAP - BTN_W).max(screen.left() + EDGE), screen.bottom() - EDGE - Self::btn_size().y);
-        let home = egui::pos2(btn_home.x, btn_home.y - GAP - size.y);
+        let home = egui::pos2((btn_home.x - (MAC_W - BTN_W)).max(screen.left() + EDGE), btn_home.y - GAP - size.y);
         let at = self.macro_frac.map_or(home, |frac| island_at(frac, screen, size));
         Rect::from_min_size(at.clamp(screen.min, (screen.max - size).max(screen.min)), size)
     }
 
-    /// The macro island's rows: grip, then the four slots.
-    fn macro_rows(island: Rect) -> [(Role, Rect); 5] {
-        let x = island.left() + BTN_PAD;
-        let w = island.width() - BTN_PAD * 2.0;
-        let rows = [(Role::MacroGrip, GRIP_H), (Role::Macro(0), MAC_H), (Role::Macro(1), MAC_H), (Role::Macro(2), MAC_H), (Role::Macro(3), MAC_H)];
-        let mut y = island.top() + BTN_PAD;
-        rows.map(|(role, h)| {
-            let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
-            y += h + BTN_GAP;
-            (role, rect)
-        })
+    /// The macro island's cells: header grip, expand and close, the visible slots,
+    /// and the footer (Commands / Flip / Attach).
+    fn macro_cells(&self, island: Rect) -> Vec<(Role, Rect)> {
+        let mut cells = Vec::new();
+        let inner = island.shrink(BTN_PAD);
+        let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), MAC_HEADER));
+        cells.push((Role::MacroGrip, Rect::from_min_size(header.min, Vec2::new(header.width() - 76.0, MAC_HEADER))));
+        cells.push((Role::MacroExpand, Rect::from_min_size(egui::pos2(header.right() - 76.0, header.top()), Vec2::new(38.0, MAC_HEADER))));
+        cells.push((Role::MacroClose, Rect::from_min_size(egui::pos2(header.right() - 38.0, header.top()), Vec2::new(38.0, MAC_HEADER))));
+        let rows = if self.macro_expanded { 4 } else { 3 };
+        let cell_w = (inner.width() - BTN_GAP * (MAC_COLS - 1) as f32) / MAC_COLS as f32;
+        for index in 0..rows * MAC_COLS {
+            let col = (index % MAC_COLS) as f32;
+            let row = (index / MAC_COLS) as f32;
+            let at = egui::pos2(inner.left() + col * (cell_w + BTN_GAP), inner.top() + MAC_HEADER + BTN_GAP + row * (MAC_H + BTN_GAP));
+            cells.push((Role::Macro(index as u8), Rect::from_min_size(at, Vec2::new(cell_w, MAC_H))));
+        }
+        let footer_y = island.bottom() - BTN_PAD - MAC_FOOTER;
+        let foot_w = (inner.width() - BTN_GAP * 2.0) / 3.0;
+        for (n, role) in [Role::MacroCmds, Role::MacroFlip, Role::MacroAttach].into_iter().enumerate() {
+            let at = egui::pos2(inner.left() + n as f32 * (foot_w + BTN_GAP), footer_y);
+            cells.push((role, Rect::from_min_size(at, Vec2::new(foot_w, MAC_FOOTER))));
+        }
+        cells
     }
 
-    /// The macro island's × zone: its grip row's right end.
-    fn macro_close(island: Rect) -> Rect {
-        Rect::from_min_size(egui::pos2(island.right() - 34.0, island.top()), Vec2::new(34.0, BTN_PAD + GRIP_H))
+    /// A slot's label: the chord's name, or the command's label (its id's tail
+    /// when the host has not supplied the catalogue).
+    fn slot_label(&self, slot: &MacroSlot) -> String {
+        match slot {
+            MacroSlot::Chord(index) => macro_def(*index).0.to_string(),
+            MacroSlot::Command(id) => self
+                .commands
+                .iter()
+                .find(|command| &command.id == id)
+                .map(|command| command.label.clone())
+                .unwrap_or_else(|| id.rsplit('.').next().unwrap_or(id).replace('_', " ")),
+        }
     }
 
     /// The button island's rows: grip, LEFT, RIGHT, CTRL, SHIFT.
@@ -753,114 +885,145 @@ impl Touchpad {
         Rect::from_min_size(egui::pos2((toggle.left() - 8.0 - w).max(screen.left() + EDGE), toggle.bottom() - CHIP.y), Vec2::new(w, CHIP.y))
     }
 
-    /// The SETTINGS chip's rect, left of the LAPTOP chip: it opens the touchpad's own
-    /// settings panel.
-    fn settings_chip_rect(&self, screen: Rect) -> Rect {
-        let laptop = self.laptop_chip_rect(screen);
-        Rect::from_min_size(egui::pos2((laptop.left() - 8.0 - CHIP.x).max(screen.left() + EDGE), laptop.top()), CHIP)
+    /// The settings button on the pad's right edge: opens Preferences, where the
+    /// touchpad's own settings live too. No separate mod menu.
+    fn settings_edge_rect(&self, screen: Rect) -> Rect {
+        let pad = self.pad(screen);
+        Rect::from_center_size(egui::pos2(pad.right(), pad.center().y), Vec2::new(44.0, 64.0))
     }
 
-    /// The settings panel's rect, centred, and its rows' label width.
-    fn settings_panel(&self, screen: Rect) -> Rect {
-        let size = Vec2::new(540.0_f32.min(screen.width() - EDGE * 2.0), 510.0_f32.min(screen.height() - EDGE * 2.0));
+    /// The command picker's panel, centred.
+    fn picker_panel(&self, screen: Rect) -> Rect {
+        let size = Vec2::new(560.0_f32.min(screen.width() - EDGE * 2.0), 620.0_f32.min(screen.height() - EDGE * 2.0));
         Rect::from_center_size(screen.center(), size)
     }
 
-    /// The settings panel's buttons: index, rect, label, and whether it reads as on.
-    /// One list drives both the hit test and the drawing, so they cannot drift apart.
-    /// Indices: 0/1 sensitivity −/+, 2..4 pad-size presets, 5..8 the macro slots (tap
-    /// cycles the catalogue, the discoverable twin of the long press), 9..11 the macro
-    /// board's dock, 12 laptop, 13 haptics, 14 the hint, 15 the sensitivity value itself.
-    fn setting_buttons(&self, screen: Rect) -> Vec<(u8, Rect, String, bool)> {
-        let panel = self.settings_panel(screen);
-        let label_w = 150.0_f32.min(panel.width() * 0.32);
-        let rows_top = panel.top() + 52.0;
-        let row_h = ((panel.height() - 52.0 - 12.0) / 10.0).max(34.0);
-        let mut buttons = Vec::new();
-        let mut row = |index: usize, items: &[(u8, String, bool)]| {
-            let y = rows_top + row_h * index as f32;
-            let x0 = panel.left() + 16.0 + label_w;
-            let w = (panel.right() - 16.0 - x0 - 8.0 * (items.len() - 1) as f32) / items.len() as f32;
-            for (n, (id, label, lit)) in items.iter().enumerate() {
-                let rect = Rect::from_min_size(egui::pos2(x0 + (w + 8.0) * n as f32, y + 4.0), Vec2::new(w, row_h - 8.0));
-                buttons.push((*id, rect, label.clone(), *lit));
+    /// The picker's entries under the current filter: the chord catalogue first,
+    /// then every host command whose label, id or group matches. Each entry is
+    /// what picking it assigns (or runs, in run mode) and its label.
+    fn picker_entries(&self) -> Vec<(MacroSlot, String, String)> {
+        let filter = self.picker.as_ref().map_or("", |picker| picker.filter.as_str()).to_lowercase();
+        let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(&filter);
+        let mut entries = Vec::new();
+        for index in 0..MACRO_COUNT {
+            let label = macro_def(index).0;
+            if matches(label) || matches("keys") {
+                entries.push((MacroSlot::Chord(index), label.to_string(), "Keys".to_string()));
             }
-        };
-        row(0, &[(0, "−".to_string(), false), (15, format!("{:.2}×", self.gain), false), (1, "+".to_string(), false)]);
-        let preset = |h: f32, w: f32| (self.pad_height - h).abs() < 0.01 && (self.pad_width - w).abs() < 0.01;
-        row(
-            1,
-            &[
-                (2, "Small".to_string(), preset(0.30, 0.50)),
-                (3, "Medium".to_string(), preset(PAD_HEIGHT, PAD_WIDTH)),
-                (4, "Large".to_string(), preset(0.60, 0.95)),
-            ],
-        );
-        let slots: Vec<(u8, String, bool)> = (0..4u8)
-            .map(|slot| (5 + slot, macro_def(self.macros[self.profile].get(usize::from(slot)).copied().unwrap_or(0)).0.to_string(), false))
-            .collect();
-        row(2, &slots);
-        row(
-            3,
-            &[
-                (16, "Auto".to_string(), self.profile_auto),
-                (17, "Model".to_string(), !self.profile_auto && self.profile == 0),
-                (18, "Sketch".to_string(), !self.profile_auto && self.profile == 1),
-            ],
-        );
-        row(
-            4,
-            &[
-                (9, "Left".to_string(), self.macro_dock == Dock::Left),
-                (10, "Floating".to_string(), self.macro_dock == Dock::Floating),
-                (11, "Right".to_string(), self.macro_dock == Dock::Right),
-            ],
-        );
-        row(5, &[(12, if self.laptop { "On".to_string() } else { "Off".to_string() }, self.laptop)]);
-        row(6, &[(13, if self.haptics_on { "On".to_string() } else { "Off".to_string() }, self.haptics_on)]);
-        row(7, &[(19, if self.magnifier_on { "On".to_string() } else { "Off".to_string() }, self.magnifier_on)]);
-        row(8, &[(14, if self.hint_dismissed { "Hidden".to_string() } else { "Shown".to_string() }, !self.hint_dismissed)]);
-        row(9, &[(20, "−".to_string(), false), (22, format!("{:.2} s", self.magnifier_delay), false), (21, "+".to_string(), false)]);
-        buttons
+        }
+        for command in &self.commands {
+            if matches(&command.label) || matches(&command.id) || matches(&command.group) {
+                entries.push((MacroSlot::Command(command.id.clone()), command.label.clone(), command.group.clone()));
+            }
+        }
+        entries
     }
 
-    /// One settings-panel button tapped.
-    fn apply_setting(&mut self, id: u8, screen: Rect) {
-        match id {
-            0 => self.gain = clamped_or(self.gain - 0.1, GAIN_RANGE, DEFAULT_GAIN),
-            1 => self.gain = clamped_or(self.gain + 0.1, GAIN_RANGE, DEFAULT_GAIN),
-            2 => (self.pad_height, self.pad_width) = (0.30, 0.50),
-            3 => (self.pad_height, self.pad_width) = (PAD_HEIGHT, PAD_WIDTH),
-            4 => (self.pad_height, self.pad_width) = (0.60, 0.95),
-            5..=8 => {
-                if let Some(entry) = self.macros[self.profile].get_mut(usize::from(id - 5)) {
-                    *entry = (*entry + 1) % MACRO_COUNT;
-                }
-            }
-            9 => (self.macro_dock, self.macro_shown) = (Dock::Left, true),
-            10 => self.macro_dock = Dock::Floating,
-            11 => (self.macro_dock, self.macro_shown) = (Dock::Right, true),
-            12 => {
-                self.laptop = !self.laptop;
-                if let Some(cursor) = self.cursor {
-                    self.cursor = Some(self.clamp_cursor(cursor, screen));
-                }
-            }
-            16 => self.profile_auto = true,
-            17 => (self.profile_auto, self.profile) = (false, 0),
-            18 => (self.profile_auto, self.profile) = (false, 1),
-            13 => self.haptics_on = !self.haptics_on,
-            19 => self.magnifier_on = !self.magnifier_on,
-            14 => self.hint_dismissed = !self.hint_dismissed,
-            20 => self.magnifier_delay = f64::from(clamped_or(self.magnifier_delay as f32 - 0.05, MAGNIFIER_DELAY_RANGE, MAGNIFIER_DELAY as f32)),
-            21 => self.magnifier_delay = f64::from(clamped_or(self.magnifier_delay as f32 + 0.05, MAGNIFIER_DELAY_RANGE, MAGNIFIER_DELAY as f32)),
-            _ => return,
+    /// The picker's visible rows: index into `picker_entries` and rect, scrolled
+    /// by whole rows and clamped to the list.
+    fn picker_rows(&self, screen: Rect) -> Vec<(u16, Rect)> {
+        let panel = self.picker_panel(screen);
+        let list_top = panel.top() + 108.0;
+        let row_h = 44.0;
+        let visible = ((panel.bottom() - 12.0 - list_top) / row_h).floor().max(0.0) as usize;
+        let total = self.picker_entries().len();
+        let scroll = self.picker.as_ref().map_or(0.0, |picker| picker.scroll);
+        let first = (scroll.max(0.0) as usize).min(total.saturating_sub(visible.max(1)));
+        (0..visible)
+            .filter_map(|n| {
+                let index = first + n;
+                (index < total).then(|| {
+                    (
+                        index as u16,
+                        Rect::from_min_size(
+                            egui::pos2(panel.left() + 16.0, list_top + n as f32 * row_h),
+                            Vec2::new(panel.width() - 32.0, row_h - 4.0),
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// A locked pair's move, clamped so neither island leaves the screen.
+    fn clamp_pair_delta(&self, screen: Rect, delta: Vec2) -> Vec2 {
+        let pair = self.macro_island(screen).union(self.btn_island(screen));
+        Vec2::new(
+            delta.x.clamp(screen.left() + 4.0 - pair.left(), screen.right() - 4.0 - pair.right()),
+            delta.y.clamp(screen.top() + 4.0 - pair.top(), screen.bottom() - 4.0 - pair.bottom()),
+        )
+    }
+
+    /// Islands never overlap: a desired top-left is resolved axis by axis from
+    /// where the island is, stopping at the pad's and the other island's edges
+    /// (with the gap), so buttons beside the pad cannot slide into each other.
+    fn resolve_move(&self, screen: Rect, size: Vec2, from: Pos2, desired: Pos2, obstacles: &[Rect]) -> Pos2 {
+        let clamp_screen =
+            |at: Pos2| at.clamp(screen.min + Vec2::splat(4.0), (screen.max - size - Vec2::splat(4.0)).max(screen.min + Vec2::splat(4.0)));
+        let hits = |at: Pos2| {
+            let rect = Rect::from_min_size(at, size).expand(GAP / 2.0);
+            obstacles.iter().any(|obstacle| rect.intersects(obstacle.expand(GAP / 2.0)))
+        };
+        let mut at = clamp_screen(from);
+        let step_x = clamp_screen(egui::pos2(desired.x, at.y));
+        if !hits(step_x) {
+            at = step_x;
         }
-        self.haptics.push(Haptic::Tap);
+        let step_y = clamp_screen(egui::pos2(at.x, desired.y));
+        if !hits(step_y) {
+            at = step_y;
+        }
+        at
+    }
+
+    /// Snap the attached pair together: the button island beside the macro board
+    /// on the chosen side, tops aligned, the pair kept on-screen and off the pad.
+    fn snap_attached(&mut self, screen: Rect) {
+        if !self.attached || self.laptop {
+            return;
+        }
+        let macro_rect = self.macro_island(screen);
+        let btn_size = Self::btn_size();
+        let pair_w = MAC_W + GAP + BTN_W;
+        let mut macro_at = macro_rect.min;
+        macro_at.x = macro_at.x.clamp(screen.left() + 4.0, (screen.right() - 4.0 - pair_w).max(screen.left() + 4.0));
+        macro_at.y = macro_at.y.clamp(screen.top() + 4.0, (screen.bottom() - 4.0 - macro_rect.height().max(btn_size.y)).max(screen.top() + 4.0));
+        let btn_at = if self.attach_right { egui::pos2(macro_at.x + MAC_W + GAP, macro_at.y) } else { egui::pos2(macro_at.x, macro_at.y) };
+        let macro_at = if self.attach_right { macro_at } else { egui::pos2(macro_at.x + BTN_W + GAP, macro_at.y) };
+        // Off the pad: shift the pair up until it clears, if it can.
+        let pad = self.pad(screen);
+        let pair = Rect::from_min_size(egui::pos2(macro_at.x.min(btn_at.x), macro_at.y), Vec2::new(pair_w, macro_rect.height().max(btn_size.y)));
+        let lift = if pair.intersects(pad.expand(GAP / 2.0)) { (pair.bottom() - pad.top() + GAP).max(0.0) } else { 0.0 };
+        let macro_at = egui::pos2(macro_at.x, (macro_at.y - lift).max(screen.top() + 4.0));
+        let btn_at = egui::pos2(btn_at.x, (btn_at.y - lift).max(screen.top() + 4.0));
+        self.macro_dock = Dock::Floating;
+        self.macro_frac = Some(island_frac_of(macro_at, screen, self.macro_size()));
+        self.btn_frac = Some(island_frac_of(btn_at, screen, btn_size));
+    }
+
+    /// Attach locks macro and buttons together; Detach frees them. Proximity
+    /// alone never attaches — only this button (or Flip) does.
+    fn toggle_attach(&mut self, screen: Rect) {
+        self.attached = !self.attached;
+        if self.attached {
+            let macro_rect = self.macro_island(screen);
+            let btn_rect = self.btn_island(screen);
+            self.attach_right = btn_rect.center().x >= macro_rect.center().x;
+            self.snap_attached(screen);
+        }
+        self.haptics.push(Haptic::Snap);
+    }
+
+    /// Flip swaps the pair's sides, attaching first if they were separate.
+    fn flip_attached(&mut self, screen: Rect) {
+        self.attach_right = !self.attach_right;
+        self.attached = true;
+        self.snap_attached(screen);
+        self.haptics.push(Haptic::Snap);
     }
 
     /// The MACRO chip tapped: open or close the macro board, wherever it lives — the
-    /// floating island, or docked fixed to the side chosen in the settings panel.
+    /// floating island, or docked fixed to the side chosen in Preferences.
     fn toggle_macro_board(&mut self) {
         self.macro_shown = !self.macro_shown;
         self.haptics.push(Haptic::Snap);
@@ -901,17 +1064,22 @@ impl Touchpad {
         if !self.enabled {
             return None;
         }
-        if self.settings_open {
-            // The panel is modal: its buttons act, anything else closes it.
-            let panel = self.settings_panel(screen);
+        if self.picker.is_some() {
+            // The picker is modal: a row picks, a drag on the list scrolls, the
+            // × or anywhere outside closes.
+            let panel = self.picker_panel(screen);
             if panel.contains(pos) {
-                for (id, rect, _, _) in self.setting_buttons(screen) {
+                if Rect::from_min_size(egui::pos2(panel.right() - 52.0, panel.top()), Vec2::new(52.0, 52.0)).contains(pos) {
+                    return Some(Role::PickerClose);
+                }
+                for (index, rect) in self.picker_rows(screen) {
                     if rect.contains(pos) {
-                        return Some(Role::Setting(id));
+                        return Some(Role::PickerItem(index));
                     }
                 }
+                return Some(Role::PickerList);
             }
-            return Some(Role::SettingsClose);
+            return Some(Role::PickerClose);
         }
         if self.sens_open {
             let (panel, _) = self.sens_panel(screen);
@@ -925,8 +1093,8 @@ impl Touchpad {
         if self.laptop_chip_rect(screen).contains(pos) {
             return Some(Role::LaptopChip);
         }
-        if self.settings_chip_rect(screen).contains(pos) {
-            return Some(Role::SettingsChip);
+        if self.settings_edge_rect(screen).contains(pos) {
+            return Some(Role::SettingsEdge);
         }
         if self.macro_chip_rect(screen).contains(pos) {
             return Some(Role::MacroChip);
@@ -942,10 +1110,7 @@ impl Touchpad {
         if self.macro_shown {
             let island = self.macro_island(screen);
             if island.contains(pos) {
-                if Self::macro_close(island).contains(pos) {
-                    return Some(Role::MacroClose);
-                }
-                for (role, rect) in Self::macro_rows(island) {
+                for (role, rect) in self.macro_cells(island) {
                     if rect.contains(pos) {
                         return Some(role);
                     }
@@ -1013,9 +1178,10 @@ impl Touchpad {
                     self.pending.push(button(cursor, PointerButton::Secondary, false, self.modifiers()));
                 }
             }
-            self.settings_open = false;
+            self.picker = None;
             self.magnifier_anchor = None;
             self.magnifier_shown = false;
+            self.magnifier_cursor = None;
             self.dragging = false;
             self.bal_held = false;
             self.jobb_pending = false;
@@ -1046,10 +1212,98 @@ impl Touchpad {
     }
 
     /// The vibrations queued since the last call, oldest first, for the host to play.
-    /// With haptics switched off in the settings panel the queue is dropped instead.
+    /// With haptics switched off in Preferences the queue is dropped instead.
     pub fn take_haptics(&mut self) -> Vec<Haptic> {
         let queued = std::mem::take(&mut self.haptics);
         if self.haptics_on { queued } else { Vec::new() }
+    }
+
+    /// The host supplies every app command for the picker, once at startup.
+    pub fn set_commands(&mut self, commands: Vec<PickerCommand>) {
+        self.commands = commands;
+    }
+
+    /// Commands macro taps and the picker asked to run, oldest first.
+    pub fn take_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.run_queue)
+    }
+
+    // Preferences sync: the Pen & Touch page edits these through the host.
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = clamped_or(opacity, OPACITY_RANGE, 1.0);
+    }
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+    pub fn set_gain(&mut self, gain: f32) {
+        self.gain = clamped_or(gain, GAIN_RANGE, DEFAULT_GAIN);
+    }
+    pub fn magnifier_on(&self) -> bool {
+        self.magnifier_on
+    }
+    pub fn set_magnifier_on(&mut self, on: bool) {
+        self.magnifier_on = on;
+    }
+    pub fn magnifier_delay(&self) -> f32 {
+        self.magnifier_delay as f32
+    }
+    pub fn set_magnifier_delay(&mut self, delay: f32) {
+        self.magnifier_delay = f64::from(clamped_or(delay, MAGNIFIER_DELAY_RANGE, MAGNIFIER_DELAY as f32));
+    }
+    pub fn haptics_on(&self) -> bool {
+        self.haptics_on
+    }
+    pub fn set_haptics_on(&mut self, on: bool) {
+        self.haptics_on = on;
+    }
+    pub fn laptop(&self) -> bool {
+        self.laptop
+    }
+    pub fn set_laptop(&mut self, on: bool) {
+        self.laptop = on;
+    }
+    pub fn profile_auto(&self) -> bool {
+        self.profile_auto
+    }
+    pub fn set_profile_auto(&mut self, on: bool) {
+        self.profile_auto = on;
+    }
+    pub fn macro_dock_u8(&self) -> u8 {
+        match self.macro_dock {
+            Dock::Floating => 0,
+            Dock::Left => 1,
+            Dock::Right => 2,
+        }
+    }
+    pub fn set_macro_dock_u8(&mut self, dock: u8) {
+        self.macro_dock = match dock {
+            1 => Dock::Left,
+            2 => Dock::Right,
+            _ => Dock::Floating,
+        };
+        if self.macro_dock != Dock::Floating {
+            self.macro_shown = true;
+        }
+    }
+    /// Pad size preset: 0 small, 1 medium, 2 large (Preferences).
+    pub fn pad_preset(&self) -> u8 {
+        if (self.pad_height - 0.30).abs() < 0.01 {
+            0
+        } else if (self.pad_height - 0.60).abs() < 0.01 {
+            2
+        } else {
+            1
+        }
+    }
+    pub fn set_pad_preset(&mut self, preset: u8) {
+        (self.pad_height, self.pad_width) = match preset {
+            0 => (0.30, 0.50),
+            2 => (0.60, 0.95),
+            _ => (PAD_HEIGHT, PAD_WIDTH),
+        };
     }
 
     /// The cursor's gain at a finger speed: the sensitivity setting scaled by the
@@ -1070,6 +1324,17 @@ impl Touchpad {
         self.haptics.push(Haptic::Tap);
     }
 
+    /// Fire a macro slot: a chord goes out as keys, a command queues for the host.
+    fn send_slot(&mut self, slot: &MacroSlot, out: &mut Vec<Event>) {
+        match slot {
+            MacroSlot::Chord(index) => self.send_macro(*index, out),
+            MacroSlot::Command(id) => {
+                self.run_queue.push(id.clone());
+                self.haptics.push(Haptic::Tap);
+            }
+        }
+    }
+
     /// Rewrite one frame's input: the islands' fingers come out, mouse events at the cursor go
     /// in. `now` is seconds on any steady clock. True while an island holds a finger, so the
     /// caller spoils the multi-finger taps and keeps frames coming.
@@ -1083,6 +1348,22 @@ impl Touchpad {
         for event in std::mem::take(events) {
             match event {
                 Event::Touch { .. } => self.touch(event, screen, now, &mut out),
+                // The picker's search filter takes typed text while it is open.
+                Event::Text(text) if self.picker.is_some() => {
+                    if let Some(picker) = &mut self.picker {
+                        picker.filter.push_str(&text);
+                        picker.scroll = 0.0;
+                    }
+                }
+                Event::Key { key: egui::Key::Backspace, pressed: true, .. } if self.picker.is_some() => {
+                    if let Some(picker) = &mut self.picker {
+                        picker.filter.pop();
+                        picker.scroll = 0.0;
+                    }
+                }
+                Event::Key { key: egui::Key::Escape, pressed: true, .. } if self.picker.is_some() => {
+                    self.picker = None;
+                }
                 Event::PointerMoved(_) | Event::PointerGone => {
                     let gone = matches!(event, Event::PointerGone);
                     if self.canvas_pending() {
@@ -1172,20 +1453,33 @@ impl Touchpad {
     /// appears only once the (first) pad finger has stayed within 1 cm
     /// ([`Touchpad::magnifier_slop`]) for the magnifier delay — a quick pad slide
     /// never flashes it. Leaving the circle before the delay is up restarts the
-    /// circle where the finger is; once up, the bubble stays until the pad finger
-    /// lifts (or the pad goes off), however far it then slides. A direct touch on
-    /// the model never raises it: that gesture is the pie's.
+    /// circle where the finger is. Once up, the bubble stays only while the
+    /// cursor stays within 10 mm of where it settled: a bigger move takes it
+    /// down and starts a fresh settle circle where the finger is, so it returns
+    /// only once the finger has settled within 1 cm for the delay again (and
+    /// stays down while it keeps moving). A direct touch on the model never
+    /// raises it: that gesture is the pie's.
     fn update_magnifier(&mut self, now: f64) {
         let pad_finger = self.fingers.iter().find(|f| f.role == Role::Pad).map(|f| f.at);
         if !self.enabled || !self.magnifier_on || pad_finger.is_none() {
             self.magnifier_anchor = None;
             self.magnifier_shown = false;
-            return;
-        }
-        if self.magnifier_shown {
+            self.magnifier_cursor = None;
             return;
         }
         let at = pad_finger.unwrap_or_default();
+        if self.magnifier_shown {
+            match (self.magnifier_cursor, self.cursor) {
+                (Some(settled), Some(cursor)) if settled.distance(cursor) > self.magnifier_slop => {
+                    self.magnifier_shown = false;
+                    self.magnifier_cursor = None;
+                    self.magnifier_anchor = Some((at, now));
+                }
+                (None, Some(cursor)) => self.magnifier_cursor = Some(cursor),
+                _ => {}
+            }
+            return;
+        }
         match self.magnifier_anchor {
             None => self.magnifier_anchor = Some((at, now)),
             Some((anchor, _)) if anchor.distance(at) > self.magnifier_slop => {
@@ -1193,6 +1487,7 @@ impl Touchpad {
             }
             Some((_, since)) if now - since >= self.magnifier_delay => {
                 self.magnifier_shown = true;
+                self.magnifier_cursor = self.cursor;
             }
             Some(_) => {}
         }
@@ -1233,7 +1528,7 @@ impl Touchpad {
                 }
             }
         }
-        let mut cycle = None;
+        let mut assign = None;
         for finger in &mut self.fingers {
             if let Role::Macro(slot) = finger.role
                 && !finger.cycled
@@ -1241,13 +1536,13 @@ impl Touchpad {
                 && finger.strayed <= HOLD_SLOP
             {
                 finger.cycled = true;
-                cycle = Some(slot);
+                assign = Some(slot);
             }
         }
-        if let Some(slot) = cycle
-            && let Some(entry) = self.macros[self.profile].get_mut(usize::from(slot))
-        {
-            *entry = (*entry + 1) % MACRO_COUNT;
+        if let Some(slot) = assign {
+            // A held macro opens the command picker for that slot: every chord
+            // and every app command is assignable from there.
+            self.picker = Some(Picker { slot: Some(slot), filter: String::new(), scroll: 0.0 });
             self.haptics.push(Haptic::Latch);
         }
     }
@@ -1417,9 +1712,9 @@ impl Touchpad {
     }
 
     /// A finger landing at `pos` may become the canvas pie: on the model below the
-    /// toolbar, alone, with nothing else held and no settings panel up. Pad on or off.
+    /// toolbar, alone, with nothing else held and no picker up. Pad on or off.
     fn canvas_candidate_at(&self, pos: Pos2) -> bool {
-        !self.settings_open
+        !self.picker.is_some()
             && self.fingers.is_empty()
             && self.canvas_down == 0
             && pos.y >= self.toolbar_bottom
@@ -1435,6 +1730,7 @@ impl Touchpad {
                     // A fresh pad touch starts a fresh magnifier circle.
                     self.magnifier_anchor = None;
                     self.magnifier_shown = false;
+                    self.magnifier_cursor = None;
                     self.speed = 0.0;
                     self.last_move = None;
                     self.gesture_start = now;
@@ -1472,6 +1768,7 @@ impl Touchpad {
                 self.shift = !self.shift;
                 self.haptics.push(Haptic::Latch);
             }
+            Role::MacroGrip => self.just_undocked = false,
             Role::SensSlider => self.set_gain_at(screen, pos),
             _ => {}
         }
@@ -1546,15 +1843,63 @@ impl Touchpad {
             }
             Role::Grip if !self.laptop => {
                 let size = Self::btn_size();
-                let min = screen.min + Vec2::splat(4.0);
-                let max = screen.max - size - Vec2::splat(4.0);
-                self.btn_frac = Some(island_frac_of((pos - grab).clamp(min, max.max(min)), screen, size));
+                let from = self.btn_island(screen).min;
+                let obstacles: Vec<Rect> = if self.attached || !self.macro_shown { Vec::new() } else { vec![self.macro_island(screen)] };
+                let mut at = self.resolve_move(screen, size, from, pos - grab, &obstacles);
+                if self.attached && self.macro_shown {
+                    at = from + self.clamp_pair_delta(screen, at - from);
+                }
+                let moved = at - from;
+                self.btn_frac = Some(island_frac_of(at, screen, size));
+                if self.attached && self.macro_shown && moved != Vec2::ZERO {
+                    // Locked together: the macro board follows by the same delta.
+                    let macro_at = self.macro_island(screen).min + moved;
+                    self.macro_dock = Dock::Floating;
+                    self.macro_frac = Some(island_frac_of(macro_at, screen, self.macro_size()));
+                }
             }
-            Role::MacroGrip if !self.laptop && self.macro_dock == Dock::Floating => {
-                let size = Self::macro_size();
-                let min = screen.min + Vec2::splat(4.0);
-                let max = screen.max - size - Vec2::splat(4.0);
-                self.macro_frac = Some(island_frac_of((pos - grab).clamp(min, max.max(min)), screen, size));
+            Role::MacroGrip if !self.laptop => {
+                let size = self.macro_size();
+                if self.macro_dock != Dock::Floating {
+                    // Docked boards slide up and down their side; dragging well
+                    // inward undocks them where the finger is.
+                    let island = self.macro_island(screen);
+                    let inward = match self.macro_dock {
+                        Dock::Left => pos.x - island.right(),
+                        Dock::Right => island.left() - pos.x,
+                        Dock::Floating => 0.0,
+                    };
+                    if inward > 70.0 {
+                        self.macro_dock = Dock::Floating;
+                        self.just_undocked = true;
+                        let at = self.resolve_move(screen, size, island.min, pos - grab, &[self.btn_island(screen)]);
+                        self.macro_frac = Some(island_frac_of(at, screen, size));
+                    } else {
+                        let travel = (screen.height() - EDGE * 2.0 - size.y).max(1.0);
+                        self.macro_dock_y = ((pos.y - grab.y - screen.top() - EDGE) / travel).clamp(0.0, 1.0);
+                        if self.attached {
+                            self.snap_attached(screen);
+                        }
+                    }
+                } else {
+                    let from = self.macro_island(screen).min;
+                    let obstacles: Vec<Rect> = if self.attached { Vec::new() } else { vec![self.btn_island(screen)] };
+                    let mut at = self.resolve_move(screen, size, from, pos - grab, &obstacles);
+                    if self.attached {
+                        at = from + self.clamp_pair_delta(screen, at - from);
+                    }
+                    let moved = at - from;
+                    self.macro_frac = Some(island_frac_of(at, screen, size));
+                    if self.attached && moved != Vec2::ZERO {
+                        let btn_at = self.btn_island(screen).min + moved;
+                        self.btn_frac = Some(island_frac_of(btn_at, screen, Self::btn_size()));
+                    }
+                }
+            }
+            Role::PickerList | Role::PickerItem(_) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.scroll = (picker.scroll - delta.y / 44.0).max(0.0);
+                }
             }
             Role::ResizeHeight => {
                 if self.laptop {
@@ -1568,6 +1913,7 @@ impl Touchpad {
                 let pad = self.pad(screen);
                 self.pad_width = ((pad.right() - pos.x) / screen.width()).clamp(PAD_WIDTH_RANGE.0, PAD_WIDTH_RANGE.1);
             }
+            Role::MacroGrip => self.just_undocked = false,
             Role::SensSlider => self.set_gain_at(screen, pos),
             _ => {}
         }
@@ -1636,10 +1982,46 @@ impl Touchpad {
                 }
             }
             Role::Macro(slot) => {
-                if tap_hold && !finger.cycled {
-                    let index = self.macros[self.profile].get(usize::from(slot)).copied().unwrap_or(0);
-                    self.send_macro(index, out);
+                if tap_hold
+                    && !finger.cycled
+                    && let Some(entry) = self.macros[self.profile].get(usize::from(slot)).cloned()
+                {
+                    self.send_slot(&entry, out);
                 }
+            }
+            Role::MacroExpand if tap => {
+                self.macro_expanded = !self.macro_expanded;
+                self.haptics.push(Haptic::Tap);
+            }
+            Role::MacroCmds if tap => {
+                self.picker = Some(Picker { slot: None, filter: String::new(), scroll: 0.0 });
+                self.haptics.push(Haptic::Tap);
+            }
+            Role::MacroFlip if tap => self.flip_attached(screen),
+            Role::MacroAttach if tap => self.toggle_attach(screen),
+            Role::PickerClose if tap => self.picker = None,
+            Role::PickerItem(index) if tap => {
+                let entry = self.picker_entries().get(usize::from(index)).map(|(slot, _, _)| slot.clone());
+                if let (Some(entry), Some(picker)) = (entry, self.picker.take()) {
+                    match picker.slot {
+                        Some(slot) => {
+                            if let Some(target) = self.macros[self.profile].get_mut(usize::from(slot)) {
+                                *target = entry;
+                            }
+                            self.haptics.push(Haptic::Latch);
+                        }
+                        None => self.send_slot(&entry, out),
+                    }
+                }
+            }
+            Role::SettingsEdge if tap => {
+                // Preferences, where the touchpad settings live: Ctrl+Comma is
+                // the app's own shortcut for it.
+                let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+                for pressed in [true, false] {
+                    out.push(Event::Key { key: egui::Key::Comma, physical_key: None, pressed, repeat: false, modifiers: ctrl });
+                }
+                self.haptics.push(Haptic::Tap);
             }
             Role::MacroGrip => {
                 if tap {
@@ -1651,13 +2033,22 @@ impl Touchpad {
                     } else {
                         self.last_macro_grip_tap = Some(now);
                     }
-                } else if !self.laptop && self.macro_dock == Dock::Floating && self.macro_frac.is_some() {
-                    let at = self.macro_island(screen).min;
-                    let target = docked(at, screen, Self::macro_size());
-                    if target != at {
-                        self.haptics.push(Haptic::Snap);
+                } else if !self.laptop && self.macro_dock == Dock::Floating && self.macro_frac.is_some() && !self.just_undocked {
+                    // Released near a side edge: dock there, keeping its height.
+                    let island = self.macro_island(screen);
+                    if island.left() - screen.left() <= EDGE + DOCK_SNAP {
+                        self.macro_dock = Dock::Left;
+                    } else if screen.right() - island.right() <= EDGE + DOCK_SNAP {
+                        self.macro_dock = Dock::Right;
                     }
-                    self.macro_frac = Some(island_frac_of(target, screen, Self::macro_size()));
+                    if self.macro_dock != Dock::Floating {
+                        let travel = (screen.height() - EDGE * 2.0 - island.height()).max(1.0);
+                        self.macro_dock_y = ((island.top() - screen.top() - EDGE) / travel).clamp(0.0, 1.0);
+                        self.haptics.push(Haptic::Snap);
+                        if self.attached {
+                            self.snap_attached(screen);
+                        }
+                    }
                 }
             }
             Role::MacroClose if tap => self.macro_shown = false,
@@ -1677,7 +2068,7 @@ impl Touchpad {
                     } else {
                         self.last_grip_tap = Some(now);
                     }
-                } else if !self.laptop && self.btn_frac.is_some() {
+                } else if !self.laptop && self.btn_frac.is_some() && !self.attached {
                     let at = self.btn_island(screen).min;
                     let target = docked(at, screen, Self::btn_size());
                     if target != at {
@@ -1686,9 +2077,6 @@ impl Touchpad {
                     self.btn_frac = Some(island_frac_of(target, screen, Self::btn_size()));
                 }
             }
-            Role::SettingsChip if tap => self.settings_open = true,
-            Role::SettingsClose if tap => self.settings_open = false,
-            Role::Setting(id) if tap => self.apply_setting(id, screen),
             Role::Toggle if tap => self.set_enabled(!self.enabled),
             Role::SensChip if tap => self.sens_open = !self.sens_open,
             Role::HintClose if tap => self.hint_dismissed = true,
@@ -1747,6 +2135,21 @@ impl Touchpad {
         self.gain = GAIN_RANGE.0 + share * (GAIN_RANGE.1 - GAIN_RANGE.0);
     }
 
+    /// The islands' colours, from the UI theme's own visuals, faded by the
+    /// opacity setting: the touchpad follows the theme, light or dark.
+    fn palette(&self, ctx: &egui::Context) -> Palette {
+        let visuals = &ctx.global_style().visuals;
+        let fade = |color: Color32| fade(color, self.opacity);
+        Palette {
+            fill: fade(visuals.panel_fill),
+            button: fade(visuals.widgets.inactive.bg_fill),
+            edge: fade(visuals.widgets.noninteractive.bg_stroke.color),
+            text: fade(visuals.text_color()),
+            muted: fade(visuals.weak_text_color()),
+            accent: fade(visuals.selection.stroke.color),
+        }
+    }
+
     /// Draw the toggle, and while on, the islands and the cursor, over the app. Taps are
     /// handled in [`Touchpad::process`]; this only paints.
     pub fn draw(&mut self, ctx: &egui::Context) {
@@ -1756,7 +2159,7 @@ impl Touchpad {
         if self.enabled {
             self.draw_islands(&painter, ctx, screen);
             self.draw_magnifier(ctx, &painter, screen);
-            self.draw_settings(&painter, screen);
+            self.draw_picker(&painter, ctx, screen);
         }
         // The pie and the MULTI chip show pad on or off: they replace the buttons.
         self.draw_pie(&painter, ctx);
@@ -1766,12 +2169,13 @@ impl Touchpad {
             painter.rect_stroke(chip, 10.0, Stroke::new(1.0, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
             painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MULTI", egui::FontId::proportional(13.0), Color32::WHITE);
         }
-        self.draw_toggle(&painter, screen);
+        self.draw_toggle(&painter, ctx, screen);
     }
 
     fn draw_islands(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
-        let fill = Color32::from_rgba_unmultiplied(16, 20, 28, 150);
-        let edge = Stroke::new(1.0, Color32::from_white_alpha(90));
+        let palette = self.palette(ctx);
+        let fill = palette.fill;
+        let edge = Stroke::new(1.0, palette.edge);
         let pad = self.pad(screen);
         let island = self.btn_island(screen);
         // The dock preview while the grip drags the button island near an edge.
@@ -1788,10 +2192,10 @@ impl Touchpad {
         }
         if self.macro_shown && self.fingers.iter().any(|f| f.role == Role::MacroGrip && f.strayed > TAP_SLOP) && self.macro_frac.is_some() {
             let island = self.macro_island(screen);
-            let target = docked(island.min, screen, Self::macro_size());
+            let target = docked(island.min, screen, self.macro_size());
             if target != island.min {
                 painter.rect_stroke(
-                    Rect::from_min_size(target, Self::macro_size()),
+                    Rect::from_min_size(target, self.macro_size()),
                     14.0,
                     Stroke::new(2.0, Color32::from_rgb(80, 220, 120)),
                     egui::StrokeKind::Inside,
@@ -1801,10 +2205,7 @@ impl Touchpad {
         // The hinge line in the laptop layout, so the fold reads as the boundary it is.
         if self.laptop {
             let y = self.hinge(screen);
-            painter.line_segment(
-                [egui::pos2(screen.left() + EDGE, y), egui::pos2(screen.right() - EDGE, y)],
-                Stroke::new(2.0, Color32::from_white_alpha(110)),
-            );
+            painter.line_segment([egui::pos2(screen.left() + EDGE, y), egui::pos2(screen.right() - EDGE, y)], Stroke::new(2.0, palette.muted));
         }
         // The pad island, dotted.
         painter.rect_filled(pad, 16.0, fill);
@@ -1813,7 +2214,7 @@ impl Touchpad {
         while y < pad.bottom() - 10.0 {
             let mut x = pad.left() + 18.0;
             while x < pad.right() - 10.0 {
-                painter.circle_filled(egui::pos2(x, y), 1.4, Color32::from_white_alpha(55));
+                painter.circle_filled(egui::pos2(x, y), 1.4, palette.muted);
                 x += 24.0;
             }
             y += 24.0;
@@ -1826,7 +2227,7 @@ impl Touchpad {
             } else {
                 Rect::from_center_size(zone.center(), Vec2::new(8.0, 56.0))
             };
-            painter.rect_filled(pill, 4.0, Color32::from_white_alpha(if held { 220 } else { 130 }));
+            painter.rect_filled(pill, 4.0, if held { palette.text } else { palette.muted });
         }
         // The hint, closable with its ×.
         if !self.hint_dismissed {
@@ -1835,11 +2236,11 @@ impl Touchpad {
                 egui::Align2::LEFT_TOP,
                 "Tap: click · hold LEFT: drag · hold RIGHT or the model: pie · hold macro: change · MACRO chip: board · 2 fingers: right-click / zoom",
                 egui::FontId::proportional(11.5),
-                Color32::from_white_alpha(170),
+                palette.muted,
             );
             let close = self.hint_close(screen).center();
             for (a, b) in [(Vec2::new(-6.0, -6.0), Vec2::new(6.0, 6.0)), (Vec2::new(6.0, -6.0), Vec2::new(-6.0, 6.0))] {
-                painter.line_segment([close + a, close + b], Stroke::new(2.0, Color32::from_white_alpha(200)));
+                painter.line_segment([close + a, close + b], Stroke::new(2.0, palette.text));
             }
         }
         // The button island.
@@ -1857,72 +2258,107 @@ impl Touchpad {
                 _ => ("", false),
             };
             if role == Role::Grip {
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), palette.muted);
                 continue;
             }
-            let bg = if lit { Color32::from_rgb(124, 92, 246) } else { Color32::from_white_alpha(36) };
+            let bg = if lit { palette.accent } else { palette.button };
             painter.rect_filled(rect, 10.0, bg);
             painter.rect_stroke(rect, 10.0, edge, egui::StrokeKind::Inside);
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), Color32::WHITE);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), palette.text);
         }
-        // The macro island, with its ×; hidden, the MACRO chip above the pad instead.
+        // The macro island: header (profile, expand, close), the slot grid, and
+        // the Commands / Flip / Attach footer, in the UI's own visual language.
         if self.macro_shown {
             let island = self.macro_island(screen);
             painter.rect_filled(island, 14.0, fill);
-            painter.rect_stroke(island, 14.0, edge, egui::StrokeKind::Inside);
-            for (role, rect) in Self::macro_rows(island) {
-                if role == Role::MacroGrip {
-                    painter.text(
-                        egui::pos2(rect.center().x - 10.0, rect.center().y),
-                        egui::Align2::CENTER_CENTER,
-                        // The grip names the active macro profile.
-                        if self.profile == 1 { "SKETCH" } else { "MODEL" },
-                        egui::FontId::proportional(11.0),
-                        Color32::from_white_alpha(160),
-                    );
-                    let close = Self::macro_close(island).center();
-                    for (a, b) in [(Vec2::new(-5.0, -5.0), Vec2::new(5.0, 5.0)), (Vec2::new(5.0, -5.0), Vec2::new(-5.0, 5.0))] {
-                        painter.line_segment([close + a, close + b], Stroke::new(2.0, Color32::from_white_alpha(200)));
+            let island_edge = if self.attached { Stroke::new(2.0, palette.accent) } else { edge };
+            painter.rect_stroke(island, 14.0, island_edge, egui::StrokeKind::Inside);
+            for (role, rect) in self.macro_cells(island) {
+                match role {
+                    Role::MacroGrip => {
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if self.profile == 1 { "SKETCH" } else { "MODEL" },
+                            egui::FontId::proportional(11.0),
+                            palette.muted,
+                        );
                     }
-                    continue;
+                    Role::MacroExpand => {
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if self.macro_expanded { "^" } else { "v" },
+                            egui::FontId::proportional(14.0),
+                            palette.text,
+                        );
+                    }
+                    Role::MacroClose => {
+                        let close = rect.center();
+                        for (a, b) in [(Vec2::new(-5.0, -5.0), Vec2::new(5.0, 5.0)), (Vec2::new(5.0, -5.0), Vec2::new(-5.0, 5.0))] {
+                            painter.line_segment([close + a, close + b], Stroke::new(2.0, palette.text));
+                        }
+                    }
+                    Role::Macro(slot) => {
+                        let held = self.fingers.iter().any(|f| f.role == role);
+                        let bg = if held { palette.accent } else { palette.button };
+                        painter.rect_filled(rect, 8.0, bg);
+                        painter.rect_stroke(rect, 8.0, edge, egui::StrokeKind::Inside);
+                        let label = self.macros[self.profile].get(usize::from(slot)).map_or_else(String::new, |entry| self.slot_label(entry));
+                        let label: String = label.chars().take(9).collect();
+                        painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), palette.text);
+                    }
+                    Role::MacroCmds | Role::MacroFlip | Role::MacroAttach => {
+                        let lit = role == Role::MacroAttach && self.attached;
+                        let bg = if lit { palette.accent } else { palette.button };
+                        painter.rect_filled(rect, 8.0, bg);
+                        painter.rect_stroke(rect, 8.0, edge, egui::StrokeKind::Inside);
+                        let label = match role {
+                            Role::MacroCmds => "Cmds",
+                            Role::MacroFlip => "Flip",
+                            _ => {
+                                if self.attached {
+                                    "Detach"
+                                } else {
+                                    "Attach"
+                                }
+                            }
+                        };
+                        painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), palette.text);
+                    }
+                    _ => {}
                 }
-                let Role::Macro(slot) = role else { continue };
-                let held = self.fingers.iter().any(|f| f.role == role);
-                let bg = if held { Color32::from_rgb(124, 92, 246) } else { Color32::from_white_alpha(36) };
-                painter.rect_filled(rect, 10.0, bg);
-                painter.rect_stroke(rect, 10.0, edge, egui::StrokeKind::Inside);
-                let label = macro_def(self.macros[self.profile].get(usize::from(slot)).copied().unwrap_or(0)).0;
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.5), Color32::WHITE);
             }
         }
         // The MACRO chip, always there, lit while the board is open: it toggles it.
         {
             let chip = self.macro_chip_rect(screen);
-            painter.rect_filled(chip, 10.0, if self.macro_shown { Color32::from_rgb(124, 92, 246) } else { fill });
+            painter.rect_filled(chip, 10.0, if self.macro_shown { palette.accent } else { fill });
             painter.rect_stroke(chip, 10.0, edge, egui::StrokeKind::Inside);
-            painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MACRO", egui::FontId::proportional(12.0), Color32::WHITE);
+            painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MACRO", egui::FontId::proportional(12.0), palette.text);
         }
         // The LAPTOP chip, lit while the laptop layout is on.
         let chip = self.laptop_chip_rect(screen);
-        painter.rect_filled(chip, 10.0, if self.laptop { Color32::from_rgb(124, 92, 246) } else { fill });
+        painter.rect_filled(chip, 10.0, if self.laptop { palette.accent } else { fill });
         painter.rect_stroke(chip, 10.0, edge, egui::StrokeKind::Inside);
-        painter.text(chip.center(), egui::Align2::CENTER_CENTER, "LAPTOP", egui::FontId::proportional(12.0), Color32::WHITE);
-        // The SETTINGS chip, lit while the settings panel is open.
-        let chip = self.settings_chip_rect(screen);
-        painter.rect_filled(chip, 10.0, if self.settings_open { Color32::from_rgb(124, 92, 246) } else { fill });
-        painter.rect_stroke(chip, 10.0, edge, egui::StrokeKind::Inside);
-        painter.text(chip.center(), egui::Align2::CENTER_CENTER, "SETTINGS", egui::FontId::proportional(12.0), Color32::WHITE);
+        painter.text(chip.center(), egui::Align2::CENTER_CENTER, "LAPTOP", egui::FontId::proportional(12.0), palette.text);
+        // The settings button on the pad's edge: Preferences, no separate menu.
+        {
+            let rect = self.settings_edge_rect(screen);
+            painter.rect_filled(rect, 10.0, fill);
+            painter.rect_stroke(rect, 10.0, edge, egui::StrokeKind::Inside);
+            // Sliders icon, drawn: three lines with knobs.
+            for (n, knob) in [-8.0, 4.0, -3.0].into_iter().enumerate() {
+                let y = rect.center().y + (n as f32 - 1.0) * 10.0;
+                painter.line_segment([egui::pos2(rect.center().x - 11.0, y), egui::pos2(rect.center().x + 11.0, y)], Stroke::new(2.0, palette.muted));
+                painter.circle_filled(egui::pos2(rect.center().x + knob, y), 3.5, palette.text);
+            }
+        }
         // The sensitivity chip, and its panel while open.
         let chip = self.chip_rect(screen);
         painter.rect_filled(chip, 10.0, fill);
         painter.rect_stroke(chip, 10.0, edge, egui::StrokeKind::Inside);
-        painter.text(
-            chip.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("{:.2}×", self.gain),
-            egui::FontId::proportional(13.0),
-            Color32::from_white_alpha(210),
-        );
+        painter.text(chip.center(), egui::Align2::CENTER_CENTER, format!("{:.2}×", self.gain), egui::FontId::proportional(13.0), palette.text);
         if self.sens_open {
             let (panel, track) = self.sens_panel(screen);
             painter.rect_filled(panel, 12.0, fill);
@@ -1932,18 +2368,18 @@ impl Touchpad {
                 egui::Align2::LEFT_TOP,
                 format!("Sensitivity {:.2}×", self.gain),
                 egui::FontId::proportional(13.0),
-                Color32::from_white_alpha(220),
+                palette.text,
             );
             let share = (self.gain - GAIN_RANGE.0) / (GAIN_RANGE.1 - GAIN_RANGE.0);
             let knob = egui::pos2(track.left() + share * track.width(), track.center().y);
-            painter.rect_filled(Rect::from_center_size(track.center(), Vec2::new(track.width(), 6.0)), 3.0, Color32::from_white_alpha(70));
-            painter.circle_filled(knob, 11.0, Color32::WHITE);
+            painter.rect_filled(Rect::from_center_size(track.center(), Vec2::new(track.width(), 6.0)), 3.0, palette.muted);
+            painter.circle_filled(knob, 11.0, palette.text);
         }
         // The cursor: a white halo under the accent ring, so it reads on any model colour,
         // with the latched modifiers named beside it.
         if let Some(cursor) = self.cursor {
             let accent = ctx.global_style().visuals.selection.stroke.color;
-            painter.circle_stroke(cursor, 15.0, Stroke::new(3.5, Color32::from_white_alpha(200)));
+            painter.circle_stroke(cursor, 15.0, Stroke::new(3.5, palette.text));
             painter.circle_stroke(cursor, 14.0, Stroke::new(2.0, accent));
             for (from, to) in [
                 (Vec2::new(-22.0, 0.0), Vec2::new(-6.0, 0.0)),
@@ -1965,13 +2401,7 @@ impl Touchpad {
                 (false, false, false) => "",
             };
             if !badge.is_empty() {
-                painter.text(
-                    cursor + Vec2::new(20.0, 14.0),
-                    egui::Align2::LEFT_TOP,
-                    badge,
-                    egui::FontId::proportional(12.0),
-                    Color32::from_rgb(170, 150, 255),
-                );
+                painter.text(cursor + Vec2::new(20.0, 14.0), egui::Align2::LEFT_TOP, badge, egui::FontId::proportional(12.0), palette.accent);
             }
         }
     }
@@ -2040,62 +2470,60 @@ impl Touchpad {
         painter.line_segment([centre - Vec2::new(0.0, 10.0), centre + Vec2::new(0.0, 10.0)], Stroke::new(1.5, accent));
     }
 
-    /// The touchpad's own settings panel: sensitivity, pad size, the macro slots (tap a
-    /// slot to cycle it), the macro board's dock, laptop mode, haptics, the hint.
-    fn draw_settings(&self, painter: &egui::Painter, screen: Rect) {
-        if !self.settings_open {
-            return;
-        }
-        let panel = self.settings_panel(screen);
-        painter.rect_filled(panel, 16.0, Color32::from_rgba_unmultiplied(16, 20, 28, 235));
-        painter.rect_stroke(panel, 16.0, Stroke::new(1.0, Color32::from_white_alpha(110)), egui::StrokeKind::Inside);
-        painter.text(
-            panel.left_top() + Vec2::new(16.0, 14.0),
-            egui::Align2::LEFT_TOP,
-            "Touchpad settings",
-            egui::FontId::proportional(16.0),
-            Color32::WHITE,
-        );
-        let close = egui::pos2(panel.right() - 24.0, panel.top() + 24.0);
+    /// The command picker: search filter, then every chord and app command,
+    /// grouped, scrollable by dragging the list. Picking assigns the slot the
+    /// picker was opened for, or runs the command outright.
+    fn draw_picker(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
+        let Some(picker) = &self.picker else { return };
+        let palette = self.palette(ctx);
+        let panel = self.picker_panel(screen);
+        painter.rect_filled(panel, 16.0, palette.fill);
+        painter.rect_stroke(panel, 16.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
+        let title = match picker.slot {
+            Some(slot) => format!("Assign macro {}", slot + 1),
+            None => "Commands".to_string(),
+        };
+        painter.text(panel.left_top() + Vec2::new(16.0, 14.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(16.0), palette.text);
+        let close = egui::pos2(panel.right() - 26.0, panel.top() + 26.0);
         for (a, b) in [(Vec2::new(-7.0, -7.0), Vec2::new(7.0, 7.0)), (Vec2::new(7.0, -7.0), Vec2::new(-7.0, 7.0))] {
-            painter.line_segment([close + a, close + b], Stroke::new(2.0, Color32::from_white_alpha(220)));
+            painter.line_segment([close + a, close + b], Stroke::new(2.0, palette.text));
         }
-        let row_h = ((panel.height() - 52.0 - 12.0) / 10.0).max(34.0);
-        for (index, label) in [
-            "Sensitivity",
-            "Pad size",
-            "Macros (tap: change)",
-            "Profile",
-            "Macro board",
-            "Laptop mode",
-            "Haptics",
-            "Magnifier",
-            "Hint",
-            "Magnifier delay",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = panel.top() + 52.0 + row_h * index as f32 + row_h / 2.0;
+        // The search box: typed text filters (the on-screen keyboard follows a
+        // tapped field in the app; here the filter also narrows by group names).
+        let search = Rect::from_min_size(egui::pos2(panel.left() + 16.0, panel.top() + 48.0), Vec2::new(panel.width() - 32.0, 44.0));
+        painter.rect_filled(search, 10.0, palette.button);
+        painter.rect_stroke(search, 10.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
+        let shown = if picker.filter.is_empty() { "Search commands".to_string() } else { picker.filter.clone() };
+        painter.text(
+            search.left_center() + Vec2::new(12.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            shown,
+            egui::FontId::proportional(14.0),
+            if picker.filter.is_empty() { palette.muted } else { palette.text },
+        );
+        let entries = self.picker_entries();
+        for (index, rect) in self.picker_rows(screen) {
+            let Some((_, label, group)) = entries.get(usize::from(index)) else { continue };
+            painter.rect_filled(rect, 8.0, palette.button);
+            painter.rect_stroke(rect, 8.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
+            painter.text(rect.left_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), palette.text);
             painter.text(
-                egui::pos2(panel.left() + 16.0, y),
-                egui::Align2::LEFT_CENTER,
-                *label,
-                egui::FontId::proportional(13.0),
-                Color32::from_white_alpha(210),
+                rect.right_center() - Vec2::new(12.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                group,
+                egui::FontId::proportional(11.0),
+                palette.muted,
             );
         }
-        for (_, rect, label, lit) in self.setting_buttons(screen) {
-            let bg = if lit { Color32::from_rgb(124, 92, 246) } else { Color32::from_white_alpha(36) };
-            painter.rect_filled(rect, 10.0, bg);
-            painter.rect_stroke(rect, 10.0, Stroke::new(1.0, Color32::from_white_alpha(90)), egui::StrokeKind::Inside);
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), Color32::WHITE);
+        if entries.is_empty() {
+            painter.text(panel.center(), egui::Align2::CENTER_CENTER, "No command matches", egui::FontId::proportional(14.0), palette.muted);
         }
     }
 
     fn draw_pie(&self, painter: &egui::Painter, ctx: &egui::Context) {
         let Some(pie) = &self.pie else { return };
-        let accent = ctx.global_style().visuals.selection.stroke.color;
+        let palette = self.palette(ctx);
+        let accent = palette.accent;
         let step = std::f32::consts::TAU / PIE_SLICES.len() as f32;
         for (index, (label, action)) in PIE_SLICES.iter().enumerate() {
             let mid = -std::f32::consts::FRAC_PI_2 + index as f32 * step;
@@ -2111,45 +2539,62 @@ impl Touchpad {
             } else if *action == PieAction::Multi && self.multi {
                 Color32::from_rgb(124, 92, 246)
             } else {
-                Color32::from_rgba_unmultiplied(16, 20, 28, 190)
+                palette.fill
             };
-            painter.add(egui::Shape::convex_polygon(points, fill, Stroke::new(1.5, Color32::from_white_alpha(120))));
+            painter.add(egui::Shape::convex_polygon(points, fill, Stroke::new(1.5, palette.edge)));
             painter.text(
                 pie.centre + Vec2::angled(mid) * (PIE_R * 0.68),
                 egui::Align2::CENTER_CENTER,
                 *label,
                 egui::FontId::proportional(13.0),
-                Color32::WHITE,
+                palette.text,
             );
         }
-        let centre_fill = if pie.selected.is_none() && !pie.left_centre { accent } else { Color32::from_rgba_unmultiplied(16, 20, 28, 220) };
+        let centre_fill = if pie.selected.is_none() && !pie.left_centre { accent } else { palette.fill };
         painter.circle_filled(pie.centre, PIE_CENTRE, centre_fill);
-        painter.circle_stroke(pie.centre, PIE_CENTRE, Stroke::new(1.5, Color32::from_white_alpha(140)));
-        painter.text(pie.centre, egui::Align2::CENTER_CENTER, "SEARCH", egui::FontId::proportional(11.0), Color32::WHITE);
+        painter.circle_stroke(pie.centre, PIE_CENTRE, Stroke::new(1.5, palette.edge));
+        painter.text(pie.centre, egui::Align2::CENTER_CENTER, "SEARCH", egui::FontId::proportional(11.0), palette.text);
     }
 
     /// The PAD toggle: a miniature of the pad island, with a green light while on.
-    fn draw_toggle(&self, painter: &egui::Painter, screen: Rect) {
+    fn draw_toggle(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
+        let palette = self.palette(ctx);
         let rect = self.toggle_rect(screen);
-        painter.rect_filled(rect, 12.0, Color32::from_rgba_unmultiplied(16, 20, 28, 170));
-        painter.rect_stroke(rect, 12.0, Stroke::new(1.0, Color32::from_white_alpha(90)), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 12.0, palette.fill);
+        painter.rect_stroke(rect, 12.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
         let mut y = rect.top() + 12.0;
         while y < rect.bottom() - 6.0 {
             let mut x = rect.left() + 12.0;
             while x < rect.right() - 6.0 {
-                painter.circle_filled(egui::pos2(x, y), 1.3, Color32::from_white_alpha(60));
+                painter.circle_filled(egui::pos2(x, y), 1.3, palette.muted);
                 x += 14.0;
             }
             y += 14.0;
         }
         let ring = rect.center() + Vec2::new(-14.0, 0.0);
-        painter.circle_stroke(ring, 8.0, Stroke::new(2.0, Color32::WHITE));
-        painter.circle_filled(ring, 1.8, Color32::WHITE);
-        painter.text(rect.center() + Vec2::new(4.0, 0.0), egui::Align2::LEFT_CENTER, "PAD", egui::FontId::proportional(14.0), Color32::WHITE);
+        painter.circle_stroke(ring, 8.0, Stroke::new(2.0, palette.text));
+        painter.circle_filled(ring, 1.8, palette.text);
+        painter.text(rect.center() + Vec2::new(4.0, 0.0), egui::Align2::LEFT_CENTER, "PAD", egui::FontId::proportional(14.0), palette.text);
         if self.enabled {
             painter.circle_filled(rect.right_top() + Vec2::new(-10.0, 10.0), 4.0, Color32::from_rgb(80, 220, 120));
         }
     }
+}
+
+/// Theme colours for the islands, already faded by the opacity setting.
+struct Palette {
+    fill: Color32,
+    button: Color32,
+    edge: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+}
+
+/// `color` at `opacity` of its alpha.
+fn fade(color: Color32, opacity: f32) -> Color32 {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, (f32::from(a) * clamped_or(opacity, OPACITY_RANGE, 1.0)) as u8)
 }
 
 /// The magnifier bubble's centre: above the cursor, flipped below it when above would
@@ -2197,16 +2642,18 @@ fn parsed_btn(value: &str) -> Option<Option<Vec2>> {
     Some(Some(Vec2::new(parsed(x, (0.0, 1.0))?, parsed(y, (0.0, 1.0))?)))
 }
 
-/// The stored macro slots: four catalogue indices, each taken modulo the catalogue so a
-/// stored index from a longer catalogue still lands on a macro. `None` for anything that is
-/// not four numbers.
-fn parsed_macros(value: &str) -> Option<[u8; 4]> {
-    let mut slots = [0u8; 4];
-    let mut parts = value.trim().split(',');
-    for slot in &mut slots {
-        *slot = parts.next()?.trim().parse::<u8>().ok()? % MACRO_COUNT;
+/// The stored macro slots: `+`-joined (v3) or comma-joined bare indices (v2),
+/// laid over the profile's defaults so a short or partly unreadable list keeps
+/// the rest. Always exactly [`MAC_SLOTS`] long.
+fn parsed_slots(value: &str, profile: usize) -> Vec<MacroSlot> {
+    let mut slots = default_slots(profile);
+    let parts: Vec<&str> = if value.contains('+') { value.split('+').collect() } else { value.split(',').collect() };
+    for (slot, part) in slots.iter_mut().zip(parts) {
+        if let Some(parsed) = MacroSlot::decode(part) {
+            *slot = parsed;
+        }
     }
-    parts.next().is_none().then_some(slots)
+    slots
 }
 
 /// Where a travel share puts an island of `size`'s top-left on this screen.
@@ -2283,7 +2730,11 @@ mod tests {
     }
 
     fn macro_row(pad: &Touchpad, role: Role) -> Pos2 {
-        Touchpad::macro_rows(pad.macro_island(SCREEN)).iter().find(|(r, _)| *r == role).map(|(_, rect)| rect.center()).unwrap_or_default()
+        pad.macro_cells(pad.macro_island(SCREEN)).iter().find(|(r, _)| *r == role).map(|(_, rect)| rect.center()).unwrap_or_default()
+    }
+
+    fn chords(indices: &[u8]) -> Vec<MacroSlot> {
+        indices.iter().map(|index| MacroSlot::Chord(*index)).collect()
     }
 
     fn key(key: egui::Key, modifiers: Modifiers) -> Vec<Event> {
@@ -2620,7 +3071,10 @@ mod tests {
         pad.btn_frac = Some(Vec2::new(0.25, 0.75));
         pad.macro_shown = false;
         pad.macro_frac = Some(Vec2::new(0.1, 0.2));
-        pad.macros[0] = [4, 5, 6, 12];
+        pad.macros[0][..4].clone_from_slice(&chords(&[4, 5, 6, 12]));
+        pad.opacity = 0.6;
+        pad.attached = true;
+        pad.macro_expanded = true;
         pad.laptop = true;
         pad.split = 0.6;
         pad.ctrl = true;
@@ -2635,7 +3089,8 @@ mod tests {
         let frac = restored.btn_frac.unwrap_or_default();
         assert!(near(frac.x, 0.25) && near(frac.y, 0.75), "{frac:?}");
         assert!(!restored.macro_shown && restored.laptop);
-        assert_eq!(restored.macros[0], [4, 5, 6, 12]);
+        assert_eq!(&restored.macros[0][..4], chords(&[4, 5, 6, 12]).as_slice());
+        assert!(near(restored.opacity, 0.6) && restored.attached && restored.macro_expanded);
         assert!(near(restored.split, 0.6), "{}", restored.split);
         let frac = restored.macro_frac.unwrap_or_default();
         assert!(near(frac.x, 0.1) && near(frac.y, 0.2), "{frac:?}");
@@ -2650,7 +3105,7 @@ mod tests {
         let mut restored = Touchpad::default();
         restored.restore_settings("v1;ph=0.5;pw=0.8;gain=2.0;sens=1;hint=1;btn=0.25,0.75");
         assert!(near(restored.pad_height, 0.5) && near(restored.gain, 2.0) && restored.hint_dismissed);
-        assert!(restored.macro_shown && !restored.laptop && restored.macros[0] == [0, 1, 2, 3]);
+        assert!(restored.macro_shown && !restored.laptop && &restored.macros[0][..4] == chords(&[0, 1, 2, 3]).as_slice());
     }
 
     /// Corrupt, empty, unknown-version and partial stored strings never panic: unreadable
@@ -2752,19 +3207,24 @@ mod tests {
         assert_eq!(pad.take_haptics(), [Haptic::Tap]);
         pad.shift = false;
         pad.process(&mut Vec::new(), SCREEN, 1.1);
-        // Long press cycles UNDO to REDO and fires nothing on lift.
+        // Long press opens the command picker for the slot and fires nothing.
         let mut events = vec![touch(2, TouchPhase::Start, slot0)];
         pad.process(&mut events, SCREEN, 2.0);
         let mut events = Vec::new();
         pad.process(&mut events, SCREEN, 2.0 + MACRO_HOLD + 0.05);
         assert!(events.is_empty(), "{events:?}");
-        assert_eq!(pad.macros[0][0], 1);
+        assert!(pad.picker.is_some(), "the picker opens for the held slot");
         let mut events = vec![touch(2, TouchPhase::End, slot0)];
         pad.process(&mut events, SCREEN, 2.7);
-        assert!(events.is_empty(), "the cycling lift fires nothing: {events:?}");
-        assert_eq!(pad.take_haptics(), [Haptic::Latch]);
+        assert!(events.is_empty(), "the held lift fires nothing: {events:?}");
+        // Pick REDO (the catalogue's second row) for the slot.
+        let row = pad.picker_rows(SCREEN).into_iter().find(|(index, _)| *index == 1).map(|(_, rect)| rect.center()).unwrap_or_default();
+        let mut events = vec![touch(5, TouchPhase::Start, row), touch(5, TouchPhase::End, row)];
+        pad.process(&mut events, SCREEN, 2.8);
+        assert!(pad.picker.is_none());
+        assert_eq!(pad.macros[0][0], MacroSlot::Chord(1), "REDO assigned from the picker");
         // The × hides, the chip brings it back.
-        let close = Touchpad::macro_close(pad.macro_island(SCREEN)).center();
+        let close = macro_row(&pad, Role::MacroClose);
         let mut events = vec![touch(3, TouchPhase::Start, close), touch(3, TouchPhase::End, close)];
         pad.process(&mut events, SCREEN, 3.0);
         assert!(!pad.macro_shown);
@@ -2849,17 +3309,18 @@ mod tests {
         let delay = pad.hold_repaint_delay(2.0).expect("a wake is due for the cycle");
         assert!(near(delay, MACRO_HOLD as f32), "{delay}");
         pad.process(&mut Vec::new(), SCREEN, 2.0 + f64::from(delay) + 0.01);
-        assert_eq!(pad.macros[0][0], 1, "UNDO cycled to REDO under a drifting finger");
+        assert!(pad.picker.is_some(), "the picker opened under a drifting finger");
         assert_eq!(pad.take_haptics(), [Haptic::Latch]);
         let mut events = vec![touch(2, TouchPhase::End, slot0 + drift)];
         pad.process(&mut events, SCREEN, 2.7);
         assert!(events.is_empty(), "the cycling lift fires nothing: {events:?}");
+        pad.picker = None;
         // A finger that strayed past the hold slop asks for no wake: its hold is dead.
         let mut events = vec![touch(3, TouchPhase::Start, slot0), touch(3, TouchPhase::Move, slot0 + Vec2::new(60.0, 0.0))];
         pad.process(&mut events, SCREEN, 3.0);
         assert!(pad.hold_repaint_delay(3.0).is_none());
         pad.process(&mut Vec::new(), SCREEN, 3.0 + MACRO_HOLD + 0.05);
-        assert_eq!(pad.macros[0][0], 1, "a slid-off finger does not cycle");
+        assert!(pad.picker.is_none(), "a slid-off finger does not open the picker");
     }
 
     /// The MACRO chip opens and closes the board; docked, it sits fixed to its side.
@@ -2887,58 +3348,136 @@ mod tests {
         assert_eq!(pad.profile, 0);
         pad.set_profile(true);
         assert_eq!(pad.profile, 1, "a sketch being edited selects the sketch profile");
-        assert_eq!(pad.macros[1], [9, 10, 11, 5], "sketch defaults: LINE CIRCLE RECT DIM");
-        pad.macros[1][0] = 7;
+        assert_eq!(&pad.macros[1][..4], chords(&[9, 10, 11, 5]).as_slice(), "sketch defaults: LINE CIRCLE RECT DIM");
+        pad.macros[1][0] = MacroSlot::Chord(7);
         pad.set_profile(false);
         assert_eq!(pad.profile, 0);
-        assert_eq!(pad.macros[0], [0, 1, 2, 3], "model slots untouched");
+        assert_eq!(&pad.macros[0][..4], chords(&[0, 1, 2, 3]).as_slice(), "model slots untouched");
         let mut restored = Touchpad::default();
         restored.restore_settings(&pad.settings());
         assert!(restored.macro_shown && restored.macro_dock == Dock::Right, "dock and open state persist");
-        assert_eq!(restored.macros[1][0], 7, "sketch slots persist");
+        assert_eq!(restored.macros[1][0], MacroSlot::Chord(7), "sketch slots persist");
         assert!(restored.profile_auto && restored.magnifier_on);
     }
 
-    /// The SETTINGS panel: macro slots cycle by tap, the dock and haptics switches act, a
-    /// tap outside closes, and the switches persist.
+    /// The settings button on the pad's edge opens Preferences (Ctrl+Comma);
+    /// the touchpad settings themselves live there and persist through the
+    /// setters the Pen & Touch page drives.
     #[test]
-    fn settings_panel_edits_and_persists() {
+    fn settings_edge_opens_preferences_and_settings_persist() {
         let mut pad = on();
-        let chip = pad.settings_chip_rect(SCREEN).center();
-        let mut events = vec![touch(1, TouchPhase::Start, chip), touch(1, TouchPhase::End, chip)];
+        let edge = pad.settings_edge_rect(SCREEN).center();
+        let mut events = vec![touch(1, TouchPhase::Start, edge), touch(1, TouchPhase::End, edge)];
         pad.process(&mut events, SCREEN, 1.0);
-        assert!(pad.settings_open);
-        let tap_button = |pad: &mut Touchpad, id: u64, button: u8, now: f64| {
-            let rect = pad.setting_buttons(SCREEN).into_iter().find(|(b, _, _, _)| *b == button).map(|(_, r, _, _)| r).unwrap_or(Rect::NOTHING);
-            let mut events = vec![touch(id, TouchPhase::Start, rect.center()), touch(id, TouchPhase::End, rect.center())];
-            pad.process(&mut events, SCREEN, now);
-        };
-        tap_button(&mut pad, 2, 5, 1.2);
-        assert_eq!(pad.macros[0][0], 1, "tapping a slot cycles UNDO to REDO");
-        tap_button(&mut pad, 3, 9, 1.4);
-        assert!(pad.macro_dock == Dock::Left && pad.macro_shown);
-        tap_button(&mut pad, 4, 1, 1.6);
-        assert!(near(pad.gain, DEFAULT_GAIN + 0.1), "{}", pad.gain);
-        tap_button(&mut pad, 5, 13, 1.8);
-        assert!(!pad.haptics_on);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        assert_eq!(events, key(egui::Key::Comma, ctrl), "the edge button sends Ctrl+Comma");
+        pad.set_opacity(0.45);
+        pad.set_gain(DEFAULT_GAIN + 0.1);
+        pad.set_haptics_on(false);
+        pad.set_magnifier_delay(MAGNIFIER_DELAY as f32 + 0.05);
+        pad.set_macro_dock_u8(1);
         assert!(pad.take_haptics().is_empty(), "haptics off drops the queue");
-        tap_button(&mut pad, 7, 21, 1.9);
-        assert!(near(pad.magnifier_delay as f32, MAGNIFIER_DELAY as f32 + 0.05), "{}", pad.magnifier_delay);
-        // A tap outside the panel closes it and clicks nothing.
-        let mut events = vec![touch(6, TouchPhase::Start, egui::pos2(30.0, 30.0)), touch(6, TouchPhase::End, egui::pos2(30.0, 30.0))];
-        pad.process(&mut events, SCREEN, 2.0);
-        assert!(!pad.settings_open);
-        assert!(events.is_empty(), "{events:?}");
         let mut restored = Touchpad::default();
         restored.restore_settings(&pad.settings());
-        assert!(restored.macro_dock == Dock::Left && !restored.haptics_on && restored.macros[0][0] == 1);
-        assert!(near(restored.magnifier_delay as f32, MAGNIFIER_DELAY as f32 + 0.05), "the magnifier delay persists: {}", restored.magnifier_delay);
-        assert!(pad.settings().contains("magdelay="), "{}", pad.settings());
-        // The short-lived v3.2 stored this delay as `hold=` (for the pie, before
-        // the clarification); it still reads, as the magnifier delay.
+        assert!(near(restored.opacity, 0.45), "opacity persists: {}", restored.opacity);
+        assert!(restored.macro_dock == Dock::Left && !restored.haptics_on);
+        assert!(near(restored.magnifier_delay as f32, MAGNIFIER_DELAY as f32 + 0.05), "the magnifier delay persists");
+        assert!(pad.settings().contains("opacity="), "{}", pad.settings());
+        // The short-lived v3.2 stored the magnifier delay as `hold=`; it reads.
         let mut legacy = Touchpad::default();
-        legacy.restore_settings("v2;mag=1;hold=0.7");
+        legacy.restore_settings("v2;mag=1;hold=0.7;macros=4,5,6,12");
         assert!(near(legacy.magnifier_delay as f32, 0.7), "{}", legacy.magnifier_delay);
+        assert_eq!(&legacy.macros[0][..4], chords(&[4, 5, 6, 12]).as_slice(), "v2 slots land in the first four");
+        assert_eq!(legacy.macros[0].len(), MAC_SLOTS);
+    }
+
+    /// Islands never overlap: dragging the button island into the macro board
+    /// or the pad stops at their edges; separate by default, Attach locks them
+    /// together, Flip swaps sides, Detach frees them.
+    #[test]
+    fn islands_collide_and_attach_only_explicitly() {
+        let mut pad = on();
+        let macro_rect = pad.macro_island(SCREEN);
+        let btn_rect = pad.btn_island(SCREEN);
+        assert!(!macro_rect.intersects(btn_rect), "home places do not overlap");
+        // Drag buttons straight at the macro board: they stop short of it.
+        let grip = row(&pad, Role::Grip);
+        let target = macro_rect.center();
+        let mut events = vec![touch(1, TouchPhase::Start, grip), touch(1, TouchPhase::Move, target), touch(1, TouchPhase::End, target)];
+        pad.process(&mut events, SCREEN, 1.0);
+        assert!(!pad.btn_island(SCREEN).intersects(pad.macro_island(SCREEN).expand(2.0)), "no overlap after the drag");
+        assert!(!pad.attached, "proximity never attaches");
+        // Attach, then dragging one moves both by the same delta.
+        pad.toggle_attach(SCREEN);
+        assert!(pad.attached);
+        let macro_before = pad.macro_island(SCREEN).min;
+        let btn_before = pad.btn_island(SCREEN).min;
+        let grip = row(&pad, Role::Grip);
+        let dest = grip + Vec2::new(-60.0, -40.0);
+        let mut events = vec![touch(2, TouchPhase::Start, grip), touch(2, TouchPhase::Move, dest), touch(2, TouchPhase::End, dest)];
+        pad.process(&mut events, SCREEN, 2.0);
+        let macro_moved = pad.macro_island(SCREEN).min - macro_before;
+        let btn_moved = pad.btn_island(SCREEN).min - btn_before;
+        assert!(btn_moved.length() > 10.0, "the pair moved: {btn_moved:?}");
+        assert!((macro_moved - btn_moved).length() < 1.0, "together: {macro_moved:?} vs {btn_moved:?}");
+        // Flip swaps sides; Detach frees them again.
+        let was_right = pad.btn_island(SCREEN).center().x > pad.macro_island(SCREEN).center().x;
+        pad.flip_attached(SCREEN);
+        let now_right = pad.btn_island(SCREEN).center().x > pad.macro_island(SCREEN).center().x;
+        assert_ne!(was_right, now_right, "flip swaps the sides");
+        pad.toggle_attach(SCREEN);
+        assert!(!pad.attached);
+    }
+
+    /// A docked macro board still slides up and down its side, and dragging
+    /// well inward undocks it.
+    #[test]
+    fn docked_macro_slides_vertically() {
+        let mut pad = on();
+        pad.macro_dock = Dock::Left;
+        pad.macro_dock_y = 1.0;
+        let grip = macro_row(&pad, Role::MacroGrip);
+        let dest = egui::pos2(grip.x, 120.0);
+        let mut events = vec![touch(1, TouchPhase::Start, grip), touch(1, TouchPhase::Move, dest), touch(1, TouchPhase::End, dest)];
+        pad.process(&mut events, SCREEN, 1.0);
+        assert!(pad.macro_dock == Dock::Left, "still docked");
+        assert!(pad.macro_island(SCREEN).top() < 200.0, "slid up: {}", pad.macro_island(SCREEN).top());
+        assert!(near(pad.macro_island(SCREEN).left(), SCREEN.left() + EDGE));
+        let grip = macro_row(&pad, Role::MacroGrip);
+        let dest = egui::pos2(grip.x + 300.0, grip.y);
+        let mut events = vec![touch(2, TouchPhase::Start, grip), touch(2, TouchPhase::Move, dest), touch(2, TouchPhase::End, dest)];
+        pad.process(&mut events, SCREEN, 2.0);
+        assert!(pad.macro_dock == Dock::Floating, "dragging inward undocks");
+    }
+
+    /// The picker lists the chord catalogue plus every host command, the
+    /// filter narrows it, assigning a command slot queues it on tap, and the
+    /// Commands footer runs a command outright.
+    #[test]
+    fn picker_lists_all_commands_and_assigns() {
+        let mut pad = on();
+        pad.set_commands(vec![
+            PickerCommand { id: "model.extrude".into(), label: "Extrude".into(), group: "Model".into() },
+            PickerCommand { id: "model.fillet".into(), label: "Fillet".into(), group: "Model".into() },
+        ]);
+        assert_eq!(pad.picker_entries().len(), usize::from(MACRO_COUNT) + 2);
+        pad.picker = Some(Picker { slot: Some(0), filter: "extr".into(), scroll: 0.0 });
+        let entries = pad.picker_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, "Extrude");
+        let row = pad.picker_rows(SCREEN)[0].1.center();
+        let mut events = vec![touch(1, TouchPhase::Start, row), touch(1, TouchPhase::End, row)];
+        pad.process(&mut events, SCREEN, 1.0);
+        assert_eq!(pad.macros[0][0], MacroSlot::Command("model.extrude".into()));
+        // Tapping the slot queues the command for the host.
+        let slot0 = macro_row(&pad, Role::Macro(0));
+        let mut events = vec![touch(2, TouchPhase::Start, slot0), touch(2, TouchPhase::End, slot0)];
+        pad.process(&mut events, SCREEN, 2.0);
+        assert_eq!(pad.take_commands(), ["model.extrude"]);
+        // The assignment persists.
+        let mut restored = Touchpad::default();
+        restored.restore_settings(&pad.settings());
+        assert_eq!(restored.macros[0][0], MacroSlot::Command("model.extrude".into()));
     }
 
     /// The acceleration curve: a creep moves the cursor less than the sensitivity setting, a
@@ -3154,9 +3693,9 @@ mod tests {
 
     /// The 1 cm / 0.5 s rule is the magnifier's, on pad touch only: the bubble
     /// appears once the pad finger has stayed within 1 cm for the delay, a quick
-    /// slide out of the circle restarts it (no flash), once up it stays until the
-    /// finger lifts, and a direct canvas touch never raises it. The circle is
-    /// 1 cm of glass at the host's density; a bogus density falls back.
+    /// slide out of the circle restarts it (no flash), a cursor move over 10 mm
+    /// takes it down again, and a direct canvas touch never raises it. The
+    /// circle is 1 cm of glass at the host's density; a bogus density falls back.
     #[test]
     fn magnifier_waits_for_the_pad_finger_to_settle() {
         let mut pad = on();
@@ -3172,10 +3711,11 @@ mod tests {
         assert!(!pad.magnifier_shown, "not before the delay is up");
         pad.process(&mut Vec::new(), SCREEN, 1.0 + MAGNIFIER_DELAY + 0.01);
         assert!(pad.magnifier_shown, "settled within 1 cm for the delay: the bubble is up");
-        // Once up it stays while the finger slides on, and goes with the lift.
+        // Once up, a slide that moves the cursor over 10 mm takes it down again,
+        // and the lift keeps it down.
         let mut events = vec![touch(1, TouchPhase::Move, PAD + Vec2::new(150.0, 0.0))];
         pad.process(&mut events, SCREEN, 1.7);
-        assert!(pad.magnifier_shown, "sliding on keeps the bubble");
+        assert!(!pad.magnifier_shown, "moving the cursor over 10 mm hides the bubble");
         let mut events = up(1, PAD + Vec2::new(150.0, 0.0));
         pad.process(&mut events, SCREEN, 1.8);
         assert!(!pad.magnifier_shown, "the lift takes the bubble down");
@@ -3209,6 +3749,52 @@ mod tests {
         assert!(!pad.magnifier_shown);
         pad.set_canvas(Some(SCREEN), 120.0, f32::NAN);
         assert!(near(pad.magnifier_slop, MAGNIFIER_CM * POINTS_PER_CM), "{}", pad.magnifier_slop);
+    }
+
+    /// István's 10 mm rule: once the bubble is up, small cursor moves keep it,
+    /// a move over 10 mm from where the cursor settled hides it, it stays down
+    /// while the finger keeps moving, and it returns only after the finger
+    /// settles within a fresh 1 cm circle for the magnifier delay.
+    #[test]
+    fn magnifier_hides_when_the_cursor_moves_over_10mm() {
+        let mut pad = on();
+        // 40 points per centimetre, so the 10 mm circle is 40 points.
+        pad.set_canvas(Some(SCREEN), 120.0, 40.0);
+        let mut events = down(1, PAD);
+        pad.process(&mut events, SCREEN, 1.0);
+        pad.process(&mut Vec::new(), SCREEN, 1.0 + MAGNIFIER_DELAY + 0.01);
+        assert!(pad.magnifier_shown, "settled: the bubble is up");
+        // A small slide moves the cursor well under 10 mm: the bubble stays.
+        let mut events = vec![touch(1, TouchPhase::Move, PAD + Vec2::new(20.0, 0.0))];
+        pad.process(&mut events, SCREEN, 1.8);
+        assert!(pad.magnifier_shown, "a cursor move within 10 mm keeps the bubble");
+        // Sliding on past 10 mm from the settled spot hides it.
+        let mut events = vec![touch(1, TouchPhase::Move, PAD + Vec2::new(70.0, 0.0))];
+        pad.process(&mut events, SCREEN, 1.9);
+        assert!(!pad.magnifier_shown, "over 10 mm from settled: the bubble is down");
+        // It stays down while the finger keeps moving, however long that takes:
+        // each leg out of the fresh circle restarts the settle delay.
+        for (at, when) in [(120.0, 2.0), (170.0, 2.4), (220.0, 2.9)] {
+            let mut events = vec![touch(1, TouchPhase::Move, PAD + Vec2::new(at, 0.0))];
+            pad.process(&mut events, SCREEN, when);
+            assert!(!pad.magnifier_shown, "still moving at {when}: no bubble");
+        }
+        // Settled again: nothing before the delay, the bubble after it.
+        pad.process(&mut Vec::new(), SCREEN, 2.9 + MAGNIFIER_DELAY - 0.01);
+        assert!(!pad.magnifier_shown, "re-settling: not before the delay is up");
+        pad.process(&mut Vec::new(), SCREEN, 2.9 + MAGNIFIER_DELAY + 0.01);
+        assert!(pad.magnifier_shown, "settled anew for the delay: the bubble is back");
+        // Exactly 10 mm from the new settled spot still keeps it; past that hides it.
+        let settled = pad.magnifier_cursor.expect("the settled cursor is remembered");
+        pad.cursor = Some(settled + Vec2::new(pad.magnifier_slop, 0.0));
+        pad.process(&mut Vec::new(), SCREEN, 3.6);
+        assert!(pad.magnifier_shown, "exactly 10 mm keeps the bubble");
+        pad.cursor = Some(settled + Vec2::new(pad.magnifier_slop + 1.0, 0.0));
+        pad.process(&mut Vec::new(), SCREEN, 3.7);
+        assert!(!pad.magnifier_shown, "past 10 mm hides the bubble");
+        let mut events = up(1, PAD + Vec2::new(220.0, 0.0));
+        pad.process(&mut events, SCREEN, 3.8);
+        assert!(!pad.magnifier_shown, "the lift keeps the bubble down");
     }
 
     /// The magnifier bubble never covers the toolbar: near the top it flips below the
