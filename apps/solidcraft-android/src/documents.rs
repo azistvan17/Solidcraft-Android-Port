@@ -181,6 +181,15 @@ impl Documents {
         }
     }
 
+    /// A short vibration for the touchpad's taps, latches, docks and pie (fork feature);
+    /// the activity plays it, and a failure only logs.
+    pub fn vibrate(&self, millis: i64) {
+        self.call("vibrate", |env, activity| {
+            env.call_method(activity, jni_str!("vibrate"), jni_sig!("(J)V"), &[JValue::Long(millis)])?;
+            Ok(())
+        });
+    }
+
     /// Ask for a document to open; the future answers with its local copy.
     pub fn pick_open(&mut self) -> FilePickerFuture {
         self.start(Purpose::Open, None, |env, activity| {

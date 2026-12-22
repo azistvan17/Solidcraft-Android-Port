@@ -540,6 +540,14 @@ impl AndroidPointers {
         false
     }
 
+    /// The touchpad holds a finger: no tap of several fingers, and no joined finger moving the
+    /// pointer, may come of this gesture (the pad makes its own clicks at its cursor).
+    pub fn spoil_taps(&mut self) {
+        self.taps.spoil();
+        self.tapped = None;
+        self.joined = None;
+    }
+
     /// The events since the last frame, once.
     pub fn take(&mut self) -> PointerFrame {
         std::mem::take(&mut self.frame)
