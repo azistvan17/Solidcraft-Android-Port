@@ -7,6 +7,9 @@
          listens until the user turns it on. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- The on-screen touchpad's tap/latch/dock/pie vibrations (fork feature). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!-- Fullscreen: the system bars would otherwise draw over the title bar (Android 15 and later
          lay every app out edge to edge). -->
     <!-- The app is Rust, loaded by NativeActivity; SolidCraftActivity adds the document pickers. -->
