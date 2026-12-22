@@ -141,6 +141,30 @@ public class SolidCraftActivity extends NativeActivity {
         return onScreen;
     }
 
+    /**
+     * A short vibration for the on-screen touchpad (fork feature): a tap's click, a latch,
+     * a dock snapping home, the pie. Needs the VIBRATE permission in the manifest; without
+     * a vibrator, or if the system refuses, it quietly does nothing.
+     */
+    public void vibrate(long millis) {
+        try {
+            android.os.Vibrator vibrator;
+            if (Build.VERSION.SDK_INT >= 31) {
+                android.os.VibratorManager manager =
+                        (android.os.VibratorManager) getSystemService(VIBRATOR_MANAGER_SERVICE);
+                vibrator = manager == null ? null : manager.getDefaultVibrator();
+            } else {
+                vibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                vibrator.vibrate(android.os.VibrationEffect.createOneShot(
+                        millis, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (RuntimeException e) {
+            // No vibration is not worth a crash.
+        }
+    }
+
     /** Put text on the clipboard (egui's Copy: the MCP server's address and command). */
     public void copyText(String text) {
         runOnUiThread(() -> {
