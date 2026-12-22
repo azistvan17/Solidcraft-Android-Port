@@ -314,6 +314,39 @@ mod android {
             } else {
                 self.app.ui(&mut ui.new_child(egui::UiBuilder::new().max_rect(content)));
             }
+            // Commands macro taps and the picker asked to run.
+            for id in self.touchpad.take_commands() {
+                self.app.start(&id);
+            }
+            // Touchpad settings live in Preferences (Pen & Touch): publish the
+            // current values, apply the page's edits when it marks them changed.
+            {
+                let cell = solidcraft_ui_egui::prefs::touchpad::shared(ui.ctx());
+                if let Ok(mut prefs) = cell.lock() {
+                    if prefs.changed {
+                        prefs.changed = false;
+                        self.touchpad.set_opacity(prefs.opacity);
+                        self.touchpad.set_gain(prefs.gain);
+                        self.touchpad.set_pad_preset(prefs.pad_preset);
+                        self.touchpad.set_magnifier_on(prefs.magnifier);
+                        self.touchpad.set_magnifier_delay(prefs.magnifier_delay);
+                        self.touchpad.set_haptics_on(prefs.haptics);
+                        self.touchpad.set_laptop(prefs.laptop);
+                        self.touchpad.set_profile_auto(prefs.profile_auto);
+                        self.touchpad.set_macro_dock_u8(prefs.macro_dock);
+                    } else {
+                        prefs.opacity = self.touchpad.opacity();
+                        prefs.gain = self.touchpad.gain();
+                        prefs.pad_preset = self.touchpad.pad_preset();
+                        prefs.magnifier = self.touchpad.magnifier_on();
+                        prefs.magnifier_delay = self.touchpad.magnifier_delay();
+                        prefs.haptics = self.touchpad.haptics_on();
+                        prefs.laptop = self.touchpad.laptop();
+                        prefs.profile_auto = self.touchpad.profile_auto();
+                        prefs.macro_dock = self.touchpad.macro_dock_u8();
+                    }
+                }
+            }
             self.touchpad.draw(ui.ctx());
             self.keyboard.frame(ui.ctx());
             // egui's Copy has no clipboard on Android: hand what it copied to the system's.
@@ -496,6 +529,18 @@ mod android {
                 if let Some(stored) = cc.storage.and_then(|s| s.get_string(crate::touchpad::STORAGE_KEY)) {
                     touchpad.restore_settings(&stored);
                 }
+                // Every app command for the macro picker: assignable to a slot,
+                // or run outright from the Commands footer.
+                touchpad.set_commands(
+                    solidcraft_engine_app::command_specs()
+                        .into_iter()
+                        .map(|spec| crate::touchpad::PickerCommand {
+                            id: spec.id.to_string(),
+                            label: spec.label.to_string(),
+                            group: if spec.tab.is_empty() { spec.panel.to_string() } else { spec.tab.to_string() },
+                        })
+                        .collect(),
+                );
                 Ok(Box::new(Shell {
                     app,
                     frames: 0,
