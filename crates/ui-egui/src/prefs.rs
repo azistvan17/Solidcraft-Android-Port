@@ -42,6 +42,7 @@ mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
 mod pen;
+pub mod touchpad;
 mod platform;
 mod privacy;
 mod security;
