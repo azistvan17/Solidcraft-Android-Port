@@ -13,6 +13,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| touch(app, ui));
         ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
+        super::touchpad::section(ui);
         reports(app, ui);
     });
 }
