@@ -144,6 +144,46 @@ mod android {
             || solidcraft_ui_egui::scenario::rects("dialog:window").len() > usize::from(app.messages.open)
     }
 
+    impl Shell {
+        /// Touchpad settings live in Preferences (Pen & Touch): publish the
+        /// current values, apply the page's edits when it marks them changed.
+        /// Run before and after the app's frame: before, so a restored Touch
+        /// UI choice reaches the app (which hides its chrome from the shared
+        /// cell) and the touchpad in the same frame; after, so a checkbox
+        /// ticked this frame applies to this frame's painting. The two must
+        /// never disagree — chrome hidden by the cell while the touchpad
+        /// still thinks Touch UI is off leaves no UI at all.
+        fn sync_touchpad_prefs(&mut self, ctx: &egui::Context) {
+            let cell = solidcraft_ui_egui::prefs::touchpad::shared(ctx);
+            if let Ok(mut prefs) = cell.lock() {
+                if prefs.changed {
+                    prefs.changed = false;
+                    self.touchpad.set_opacity(prefs.opacity);
+                    self.touchpad.set_gain(prefs.gain);
+                    self.touchpad.set_pad_preset(prefs.pad_preset);
+                    self.touchpad.set_magnifier_on(prefs.magnifier);
+                    self.touchpad.set_magnifier_delay(prefs.magnifier_delay);
+                    self.touchpad.set_haptics_on(prefs.haptics);
+                    self.touchpad.set_laptop(prefs.laptop);
+                    self.touchpad.set_profile_auto(prefs.profile_auto);
+                    self.touchpad.set_macro_dock_u8(prefs.macro_dock);
+                    self.touchpad.set_touch_ui(prefs.touch_ui);
+                } else {
+                    prefs.opacity = self.touchpad.opacity();
+                    prefs.gain = self.touchpad.gain();
+                    prefs.pad_preset = self.touchpad.pad_preset();
+                    prefs.magnifier = self.touchpad.magnifier_on();
+                    prefs.magnifier_delay = self.touchpad.magnifier_delay();
+                    prefs.haptics = self.touchpad.haptics_on();
+                    prefs.laptop = self.touchpad.laptop();
+                    prefs.profile_auto = self.touchpad.profile_auto();
+                    prefs.macro_dock = self.touchpad.macro_dock_u8();
+                    prefs.touch_ui = self.touchpad.touch_ui();
+                }
+            }
+        }
+    }
+
     impl eframe::App for Shell {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             if let Some(gpu) = self.gpu.take() {
@@ -310,6 +350,7 @@ mod android {
             // Below a desktop window's caption bar (the safe-area inset set in raw_input_hook):
             // egui's root Ui covers the whole window.
             let content = ui.ctx().content_rect();
+            self.sync_touchpad_prefs(ui.ctx());
             if content == ui.max_rect() {
                 self.app.ui(ui);
             } else {
@@ -319,37 +360,7 @@ mod android {
             for id in self.touchpad.take_commands() {
                 self.app.start(&id);
             }
-            // Touchpad settings live in Preferences (Pen & Touch): publish the
-            // current values, apply the page's edits when it marks them changed.
-            {
-                let cell = solidcraft_ui_egui::prefs::touchpad::shared(ui.ctx());
-                if let Ok(mut prefs) = cell.lock() {
-                    if prefs.changed {
-                        prefs.changed = false;
-                        self.touchpad.set_opacity(prefs.opacity);
-                        self.touchpad.set_gain(prefs.gain);
-                        self.touchpad.set_pad_preset(prefs.pad_preset);
-                        self.touchpad.set_magnifier_on(prefs.magnifier);
-                        self.touchpad.set_magnifier_delay(prefs.magnifier_delay);
-                        self.touchpad.set_haptics_on(prefs.haptics);
-                        self.touchpad.set_laptop(prefs.laptop);
-                        self.touchpad.set_profile_auto(prefs.profile_auto);
-                        self.touchpad.set_macro_dock_u8(prefs.macro_dock);
-                        self.touchpad.set_touch_ui(prefs.touch_ui);
-                    } else {
-                        prefs.opacity = self.touchpad.opacity();
-                        prefs.gain = self.touchpad.gain();
-                        prefs.pad_preset = self.touchpad.pad_preset();
-                        prefs.magnifier = self.touchpad.magnifier_on();
-                        prefs.magnifier_delay = self.touchpad.magnifier_delay();
-                        prefs.haptics = self.touchpad.haptics_on();
-                        prefs.laptop = self.touchpad.laptop();
-                        prefs.profile_auto = self.touchpad.profile_auto();
-                        prefs.macro_dock = self.touchpad.macro_dock_u8();
-                        prefs.touch_ui = self.touchpad.touch_ui();
-                    }
-                }
-            }
+            self.sync_touchpad_prefs(ui.ctx());
             self.touchpad.draw(ui.ctx());
             self.keyboard.frame(ui.ctx());
             // egui's Copy has no clipboard on Android: hand what it copied to the system's.

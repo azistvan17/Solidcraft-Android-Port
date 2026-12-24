@@ -1084,8 +1084,10 @@ impl Touchpad {
     /// Which island part a touch at `pos` lands on, if any.
     /// Touch UI thumb zones: big corner targets for a gamepad grip.
     fn thumb_rects(&self, screen: Rect) -> [(Role, Rect); 4] {
-        let size = Vec2::new(76.0, 56.0);
-        let y = screen.bottom() - EDGE - size.y;
+        // Raised clear of the gesture bar / curved corner: these are the whole
+        // UI in Touch UI mode, so they must not hug the glass edge.
+        let size = Vec2::new(88.0, 64.0);
+        let y = screen.bottom() - EDGE - 20.0 - size.y;
         [
             (Role::ThumbBack, Rect::from_min_size(egui::pos2(screen.left() + EDGE, y), size)),
             (Role::ThumbUndo, Rect::from_min_size(egui::pos2(screen.left() + EDGE * 2.0 + size.x, y), size)),
@@ -2235,9 +2237,6 @@ impl Touchpad {
         if self.enabled || self.touch_ui {
             self.draw_picker(&painter, ctx, screen);
         }
-        if self.touch_ui {
-            self.draw_thumb_zones(&painter, ctx, screen);
-        }
         // The pie and the MULTI chip show pad on or off: they replace the buttons.
         self.draw_pie(&painter, ctx);
         if self.multi {
@@ -2247,9 +2246,19 @@ impl Touchpad {
             painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MULTI", egui::FontId::proportional(13.0), Color32::WHITE);
         }
         self.draw_toggle(&painter, ctx, screen);
+        if self.touch_ui {
+            self.draw_thumb_zones(ctx, screen);
+        }
     }
 
-    fn draw_thumb_zones(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
+    fn draw_thumb_zones(&self, ctx: &egui::Context, screen: Rect) {
+        // Own Tooltip-order layer, painted last and fully opaque: in Touch UI
+        // these four buttons are the entire chrome, so neither the islands'
+        // opacity setting (which can fade them to 20%) nor a Foreground area
+        // the app leaves over the canvas may swallow them. The first slice
+        // painted them faded panel-fill on the Foreground layer and on the
+        // device the chrome vanished with nothing visible in the corners.
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("sc_touch_ui_thumb")));
         let palette = self.palette(ctx);
         for (role, rect) in self.thumb_rects(screen) {
             let (label, lit) = match role {
@@ -2258,20 +2267,20 @@ impl Touchpad {
                 Role::ThumbMulti => ("MULTI", self.multi),
                 _ => ("CMDS", self.picker.is_some()),
             };
-            let fill = if lit { Color32::from_rgb(124, 92, 246) } else { palette.fill };
+            let fill = if lit { Color32::from_rgb(124, 92, 246) } else { palette.button.to_opaque() };
             painter.rect_filled(rect, 14.0, fill);
-            painter.rect_stroke(rect, 14.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
+            painter.rect_stroke(rect, 14.0, Stroke::new(2.0, palette.accent.to_opaque()), egui::StrokeKind::Inside);
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::proportional(14.0),
-                if lit { Color32::WHITE } else { palette.text },
+                egui::FontId::proportional(15.0),
+                if lit { Color32::WHITE } else { palette.text.to_opaque() },
             );
         }
         // The back edge, hinted.
         let edge = Rect::from_min_max(egui::pos2(screen.left(), screen.center().y - 60.0), egui::pos2(screen.left() + 6.0, screen.center().y + 60.0));
-        painter.rect_filled(edge, 3.0, palette.muted);
+        painter.rect_filled(edge, 3.0, palette.accent.to_opaque());
     }
 
     fn draw_islands(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
@@ -2885,6 +2894,40 @@ mod tests {
         let mut restored = Touchpad::default();
         restored.restore_settings(&pad.settings());
         assert!(restored.touch_ui());
+    }
+
+    /// Regression (device, build #27): Touch UI hid the chrome but no thumb
+    /// zones showed in the corners. They must paint opaque labels inside the
+    /// screen even at the islands' minimum opacity, pad off.
+    #[test]
+    fn touch_ui_thumb_zones_paint_opaque_labels() {
+        let mut pad = Touchpad::default();
+        pad.set_touch_ui(true);
+        pad.set_opacity(0.2);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| pad.draw(ui.ctx()));
+        let labels: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for label in ["BACK", "UNDO", "MULTI", "CMDS"] {
+            assert!(labels.iter().any(|shown| shown == label), "{label} not painted: {labels:?}");
+        }
+        for (_, rect) in pad.thumb_rects(SCREEN) {
+            assert!(SCREEN.contains_rect(rect), "thumb rect {rect:?} off screen");
+            assert!(rect.bottom() <= SCREEN.bottom() - 20.0, "thumb rect {rect:?} hugs the gesture bar");
+            let opaque = out.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) => shape.rect == rect && shape.fill.a() == 255,
+                _ => false,
+            });
+            assert!(opaque, "no opaque fill painted at {rect:?}");
+        }
+        out.textures_delta.clear();
     }
 
     /// Sliding on the pad moves the cursor by the gain and nothing of the finger reaches the
