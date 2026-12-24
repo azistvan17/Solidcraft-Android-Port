@@ -54,6 +54,11 @@
 //! - the cursor accelerates like a real touchpad's: slow slides move it finely, fast slides
 //!   throw it further, and the sensitivity setting scales the whole curve;
 //! - taps, latches, docking and the pie ask the host for a short vibration ([`Haptic`]);
+//! - Touch UI (experimental, Preferences): the host hides the ribbon/panels for a
+//!   full-canvas model; thumb zones in the bottom corners (BACK/UNDO left,
+//!   MULTI/CMDS right), a left-edge swipe right is Back, and the button island
+//!   shows no CTRL/SHIFT (PC modifiers have no place in the phone UI; MULTI is
+//!   the sticky selection toggle). Off by default, fully reversible;
 //! - the LAPTOP chip switches to the half-open foldable layout: the model keeps the top half,
 //!   the pad fills the bottom half between the button and macro columns, a hinge line marks
 //!   the fold, and the cursor stays above it. The top handle moves the split. Posture is not
@@ -343,6 +348,13 @@ enum Role {
     HintClose,
     /// A finger held still on the model itself, its press held back while the gesture
     /// decides between the app's own touch (tap, drag, a second finger) and the pie.
+    /// Touch UI thumb zones (bottom corners, gamepad grip).
+    ThumbBack,
+    ThumbUndo,
+    ThumbMulti,
+    ThumbCmds,
+    /// Touch UI left-edge swipe: slide right and lift for Back.
+    EdgeBack,
     Canvas,
     /// A finger that landed while the pie is open: eaten, so steering the pie never
     /// also zooms or orbits.
@@ -401,6 +413,9 @@ pub struct Touchpad {
     /// Sticky multi-select (the pie's MULTI slice): selection clicks carry SHIFT while
     /// it is on, pad on or off. Session-only, never a setting.
     multi: bool,
+    /// Touch UI (experimental): full-canvas, thumb zones, no CTRL/SHIFT rows.
+    /// Persisted; off by default so the desktop chrome stays until chosen.
+    touch_ui: bool,
     /// The model's canvas rect and the toolbar's bottom edge, as the host last reported
     /// them: a canvas long press must land on the canvas below the toolbar, and the
     /// magnifier bubble stays below that edge. `None` canvas (the host has not said, or
@@ -546,6 +561,7 @@ impl Default for Touchpad {
             jobb_held: false,
             pie: None,
             multi: false,
+            touch_ui: false,
             canvas: None,
             toolbar_bottom: 0.0,
             magnifier_slop: MAGNIFIER_CM * POINTS_PER_CM,
@@ -618,7 +634,7 @@ impl Touchpad {
         };
         let slots = |profile: usize| self.macros[profile].iter().map(MacroSlot::encode).collect::<Vec<_>>().join("+");
         format!(
-            "v3;ph={:.6};pw={:.6};gain={:.6};sens={};hint={};btn={};mac={};macfrac={};macros={};lap={};split={:.6};dock={};hap={};macrosk={};prof={};profauto={};mag={};magdelay={:.6};opacity={:.6};attach={};attachr={};docky={:.6};macexp={}",
+            "v3;ph={:.6};pw={:.6};gain={:.6};sens={};hint={};btn={};mac={};macfrac={};macros={};lap={};split={:.6};dock={};hap={};macrosk={};prof={};profauto={};mag={};magdelay={:.6};opacity={:.6};attach={};attachr={};docky={:.6};macexp={};touchui={}",
             clamped_or(self.pad_height, PAD_HEIGHT_RANGE, PAD_HEIGHT),
             clamped_or(self.pad_width, PAD_WIDTH_RANGE, PAD_WIDTH),
             clamped_or(self.gain, GAIN_RANGE, DEFAULT_GAIN),
@@ -646,6 +662,7 @@ impl Touchpad {
             u8::from(self.attach_right),
             clamped_or(self.macro_dock_y, (0.0, 1.0), 1.0),
             u8::from(self.macro_expanded),
+            u8::from(self.touch_ui),
         )
     }
 
@@ -664,6 +681,7 @@ impl Touchpad {
         let mut magnifier_delay = MAGNIFIER_DELAY;
         let (mut opacity, mut attached, mut attach_right) = (1.0f32, false, true);
         let (mut macro_dock_y, mut macro_expanded) = (1.0f32, false);
+        let mut touch_ui = false;
         if stored.len() <= 2048 {
             let mut fields = stored.split(';');
             if fields.next().is_some_and(|version| matches!(version.trim(), "v1" | "v2" | "v3")) {
@@ -700,6 +718,7 @@ impl Touchpad {
                         "attachr" => attach_right = parsed_flag(value).unwrap_or(attach_right),
                         "docky" => macro_dock_y = parsed(value, (0.0, 1.0)).unwrap_or(macro_dock_y),
                         "macexp" => macro_expanded = parsed_flag(value).unwrap_or(macro_expanded),
+                        "touchui" => touch_ui = parsed_flag(value).unwrap_or(touch_ui),
                         _ => {}
                     }
                 }
@@ -727,6 +746,12 @@ impl Touchpad {
         self.attach_right = attach_right;
         self.macro_dock_y = macro_dock_y;
         self.macro_expanded = macro_expanded;
+        self.touch_ui = touch_ui;
+        if self.touch_ui {
+            // No PC modifiers in the phone UI.
+            self.ctrl = false;
+            self.shift = false;
+        }
     }
 
     /// The hinge's y in the laptop layout: the model above it, the islands below.
@@ -1057,9 +1082,32 @@ impl Touchpad {
     }
 
     /// Which island part a touch at `pos` lands on, if any.
+    /// Touch UI thumb zones: big corner targets for a gamepad grip.
+    fn thumb_rects(&self, screen: Rect) -> [(Role, Rect); 4] {
+        let size = Vec2::new(76.0, 56.0);
+        let y = screen.bottom() - EDGE - size.y;
+        [
+            (Role::ThumbBack, Rect::from_min_size(egui::pos2(screen.left() + EDGE, y), size)),
+            (Role::ThumbUndo, Rect::from_min_size(egui::pos2(screen.left() + EDGE * 2.0 + size.x, y), size)),
+            (Role::ThumbMulti, Rect::from_min_size(egui::pos2(screen.right() - EDGE * 2.0 - size.x * 2.0, y), size)),
+            (Role::ThumbCmds, Rect::from_min_size(egui::pos2(screen.right() - EDGE - size.x, y), size)),
+        ]
+    }
+
     fn role_at(&self, screen: Rect, pos: Pos2) -> Option<Role> {
         if self.toggle_rect(screen).contains(pos) {
             return Some(Role::Toggle);
+        }
+        if self.touch_ui {
+            // Thumb zones and the back edge work pad on or off: they are the UI.
+            for (role, rect) in self.thumb_rects(screen) {
+                if rect.contains(pos) {
+                    return Some(role);
+                }
+            }
+            if pos.x <= screen.left() + 24.0 {
+                return Some(Role::EdgeBack);
+            }
         }
         if !self.enabled {
             return None;
@@ -1121,6 +1169,9 @@ impl Touchpad {
         let island = self.btn_island(screen);
         if island.contains(pos) {
             for (role, rect) in Self::btn_rows(island) {
+                if self.touch_ui && matches!(role, Role::Ctrl | Role::Shift) {
+                    continue;
+                }
                 if rect.contains(pos) {
                     return Some(role);
                 }
@@ -1139,7 +1190,7 @@ impl Touchpad {
     pub fn modifiers(&self) -> Modifiers {
         // MULTI's SHIFT rides along pad on or off — replacing the buttons is its point —
         // while the island latches still go off with the pad.
-        let (ctrl, shift) = if self.enabled { (self.ctrl, self.shift) } else { (false, false) };
+        let (ctrl, shift) = if self.enabled && !self.touch_ui { (self.ctrl, self.shift) } else { (false, false) };
         Modifiers { ctrl, command: ctrl, shift: shift || self.multi, ..Modifiers::NONE }
     }
 
@@ -1270,6 +1321,16 @@ impl Touchpad {
     }
     pub fn set_profile_auto(&mut self, on: bool) {
         self.profile_auto = on;
+    }
+    pub fn touch_ui(&self) -> bool {
+        self.touch_ui
+    }
+    pub fn set_touch_ui(&mut self, on: bool) {
+        self.touch_ui = on;
+        if on {
+            self.ctrl = false;
+            self.shift = false;
+        }
     }
     pub fn macro_dock_u8(&self) -> u8 {
         match self.macro_dock {
@@ -2078,6 +2139,17 @@ impl Touchpad {
                 }
             }
             Role::Toggle if tap => self.set_enabled(!self.enabled),
+            Role::ThumbBack if tap => self.send_macro(2, out),
+            Role::ThumbUndo if tap => self.send_macro(0, out),
+            Role::ThumbMulti if tap => {
+                self.multi = !self.multi;
+                self.haptics.push(Haptic::Latch);
+            }
+            Role::ThumbCmds if tap => {
+                self.picker = Some(Picker { slot: None, filter: String::new(), scroll: 0.0 });
+                self.haptics.push(Haptic::Tap);
+            }
+            Role::EdgeBack if !cancelled && pos.x - finger.landed.x > 60.0 => self.send_macro(2, out),
             Role::SensChip if tap => self.sens_open = !self.sens_open,
             Role::HintClose if tap => self.hint_dismissed = true,
             _ => {}
@@ -2159,7 +2231,12 @@ impl Touchpad {
         if self.enabled {
             self.draw_islands(&painter, ctx, screen);
             self.draw_magnifier(ctx, &painter, screen);
+        }
+        if self.enabled || self.touch_ui {
             self.draw_picker(&painter, ctx, screen);
+        }
+        if self.touch_ui {
+            self.draw_thumb_zones(&painter, ctx, screen);
         }
         // The pie and the MULTI chip show pad on or off: they replace the buttons.
         self.draw_pie(&painter, ctx);
@@ -2170,6 +2247,31 @@ impl Touchpad {
             painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MULTI", egui::FontId::proportional(13.0), Color32::WHITE);
         }
         self.draw_toggle(&painter, ctx, screen);
+    }
+
+    fn draw_thumb_zones(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
+        let palette = self.palette(ctx);
+        for (role, rect) in self.thumb_rects(screen) {
+            let (label, lit) = match role {
+                Role::ThumbBack => ("BACK", false),
+                Role::ThumbUndo => ("UNDO", false),
+                Role::ThumbMulti => ("MULTI", self.multi),
+                _ => ("CMDS", self.picker.is_some()),
+            };
+            let fill = if lit { Color32::from_rgb(124, 92, 246) } else { palette.fill };
+            painter.rect_filled(rect, 14.0, fill);
+            painter.rect_stroke(rect, 14.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(14.0),
+                if lit { Color32::WHITE } else { palette.text },
+            );
+        }
+        // The back edge, hinted.
+        let edge = Rect::from_min_max(egui::pos2(screen.left(), screen.center().y - 60.0), egui::pos2(screen.left() + 6.0, screen.center().y + 60.0));
+        painter.rect_filled(edge, 3.0, palette.muted);
     }
 
     fn draw_islands(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
@@ -2247,6 +2349,9 @@ impl Touchpad {
         painter.rect_filled(island, 14.0, fill);
         painter.rect_stroke(island, 14.0, edge, egui::StrokeKind::Inside);
         for (role, rect) in Self::btn_rows(island) {
+            if self.touch_ui && matches!(role, Role::Ctrl | Role::Shift) {
+                continue;
+            }
             let (label, lit) = match role {
                 Role::Grip => ("BUTTONS", false),
                 Role::Bal => ("LEFT", self.bal_held),
@@ -2743,6 +2848,43 @@ mod tests {
 
     fn row(pad: &Touchpad, role: Role) -> Pos2 {
         Touchpad::btn_rows(pad.btn_island(SCREEN)).iter().find(|(r, _)| *r == role).map(|(_, rect)| rect.center()).unwrap_or_default()
+    }
+
+    /// Touch UI: thumb MULTI latches without the pad, the left-edge swipe is
+    /// Back, CTRL/SHIFT rows are inert, and the choice persists.
+    #[test]
+    fn touch_ui_thumb_zones_edge_back_and_no_pc_modifiers() {
+        let mut pad = Touchpad::default();
+        pad.set_touch_ui(true);
+        pad.process(&mut Vec::new(), SCREEN, 0.0);
+        // MULTI thumb zone (bottom-right, pad off).
+        let multi = pad.thumb_rects(SCREEN).iter().find(|(r, _)| *r == Role::ThumbMulti).map(|(_, rect)| rect.center()).unwrap_or_default();
+        let mut events = down(1, multi);
+        pad.process(&mut events, SCREEN, 0.1);
+        let mut events = up(1, multi);
+        pad.process(&mut events, SCREEN, 0.2);
+        assert!(pad.multi, "thumb MULTI latches");
+        assert!(pad.modifiers().shift && !pad.modifiers().ctrl);
+        // Left-edge swipe right: Escape.
+        let mut events = down(2, egui::pos2(8.0, 300.0));
+        pad.process(&mut events, SCREEN, 0.3);
+        let mut events = vec![touch(2, TouchPhase::Move, egui::pos2(90.0, 300.0))];
+        pad.process(&mut events, SCREEN, 0.4);
+        let mut events = up(2, egui::pos2(90.0, 300.0));
+        pad.process(&mut events, SCREEN, 0.5);
+        assert!(events.iter().any(|e| matches!(e, Event::Key { key: egui::Key::Escape, pressed: true, .. })), "{events:?}");
+        // CTRL row inert in Touch UI even with the pad on.
+        pad.set_enabled(true);
+        let ctrl_at = row(&pad, Role::Ctrl);
+        let mut events = down(3, ctrl_at);
+        pad.process(&mut events, SCREEN, 0.6);
+        let mut events = up(3, ctrl_at);
+        pad.process(&mut events, SCREEN, 0.7);
+        assert!(!pad.ctrl && !pad.modifiers().ctrl);
+        // Persists.
+        let mut restored = Touchpad::default();
+        restored.restore_settings(&pad.settings());
+        assert!(restored.touch_ui());
     }
 
     /// Sliding on the pad moves the cursor by the gain and nothing of the finger reaches the

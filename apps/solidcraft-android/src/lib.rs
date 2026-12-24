@@ -245,7 +245,8 @@ mod android {
                 || solidcraft_ui_egui::select_other::is_open(&self.app);
             self.touchpad.set_canvas(
                 if covered { None } else { self.app.viewport.rect },
-                solidcraft_ui_egui::toolbar::APP_BAR_HEIGHT + solidcraft_ui_egui::toolbar::RIBBON_HEIGHT,
+                // Touch UI hides the ribbon: the canvas pie/magnifier own the top.
+                if self.touchpad.touch_ui() { 0.0 } else { solidcraft_ui_egui::toolbar::APP_BAR_HEIGHT + solidcraft_ui_egui::toolbar::RIBBON_HEIGHT },
                 // Points per centimetre of glass: Android's scale factor is density/160
                 // (a point is 1/160 inch at zoom 1), and the interface zoom scales it,
                 // so the magnifier's 1 cm circle stays physical at 65%.
@@ -334,6 +335,7 @@ mod android {
                         self.touchpad.set_laptop(prefs.laptop);
                         self.touchpad.set_profile_auto(prefs.profile_auto);
                         self.touchpad.set_macro_dock_u8(prefs.macro_dock);
+                        self.touchpad.set_touch_ui(prefs.touch_ui);
                     } else {
                         prefs.opacity = self.touchpad.opacity();
                         prefs.gain = self.touchpad.gain();
@@ -344,6 +346,7 @@ mod android {
                         prefs.laptop = self.touchpad.laptop();
                         prefs.profile_auto = self.touchpad.profile_auto();
                         prefs.macro_dock = self.touchpad.macro_dock_u8();
+                        prefs.touch_ui = self.touchpad.touch_ui();
                     }
                 }
             }

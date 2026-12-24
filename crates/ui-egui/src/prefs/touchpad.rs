@@ -18,6 +18,8 @@ pub struct TouchpadPrefs {
     pub profile_auto: bool,
     /// Macro board dock: 0 floating, 1 left, 2 right.
     pub macro_dock: u8,
+    /// Touch UI (experimental): hide ribbon/panels, thumb zones, no CTRL/SHIFT.
+    pub touch_ui: bool,
     /// The page edited a value; the shell applies it and clears this.
     pub changed: bool,
 }
@@ -34,6 +36,7 @@ impl Default for TouchpadPrefs {
             laptop: false,
             profile_auto: true,
             macro_dock: 0,
+            touch_ui: false,
             changed: false,
         }
     }
@@ -51,6 +54,12 @@ fn cell(ctx: &egui::Context) -> TouchpadPrefsCell {
 /// The shell's handle on the shared cell, for publishing and applying values.
 pub fn shared(ctx: &egui::Context) -> TouchpadPrefsCell {
     cell(ctx)
+}
+
+/// Whether Touch UI is on (the Android shell publishes it each frame; on
+/// desktop the cell never changes from its default, so this stays false).
+pub fn touch_ui(ctx: &egui::Context) -> bool {
+    cell(ctx).lock().map(|prefs| prefs.touch_ui).unwrap_or(false)
 }
 
 /// The Touchpad section of the Pen & Touch page. Plain egui controls, English
@@ -86,6 +95,8 @@ pub(super) fn section(ui: &mut egui::Ui) {
         ui.label("Magnifier delay");
         changed |= ui.add(egui::Slider::new(&mut prefs.magnifier_delay, 0.25..=1.0).step_by(0.05).suffix(" s")).changed();
     });
+    changed |= ui.checkbox(&mut prefs.touch_ui, "Touch UI (experimental)").changed();
+    ui.label("Full-canvas model: ribbon and panels hidden, thumb zones (BACK/UNDO, MULTI/CMDS), left-edge swipe is Back, no CTRL/SHIFT. Turn off here to return.");
     changed |= ui.checkbox(&mut prefs.haptics, "Haptics").changed();
     changed |= ui.checkbox(&mut prefs.laptop, "Laptop mode").changed();
     changed |= ui.checkbox(&mut prefs.profile_auto, "Macro profile follows sketch/model").changed();

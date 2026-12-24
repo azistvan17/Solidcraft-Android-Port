@@ -1912,15 +1912,24 @@ impl crate::SolveApp {
         }
         // Chrome paints and receives input above the full-domain scene. Its
         // measured rectangles affect usable space, never the camera projection.
-        crate::status_bar::show(self, ui);
-        if !self.embedded {
-            crate::toolbar::toolbar(self, ui);
+        // Touch UI (Android fork, experimental): no status bar, ribbon or
+        // docked panels over the full-canvas model; thumb zones + pie replace
+        // them. Dialogs/tool cards still show above.
+        let touch_ui = crate::prefs::touchpad::touch_ui(ui.ctx());
+        if !touch_ui {
+            crate::status_bar::show(self, ui);
+            if !self.embedded {
+                crate::toolbar::toolbar(self, ui);
+            }
         }
         crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Viewport)
             .central()
             .frame(crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Viewport).edge_frame(egui::Color32::TRANSPARENT))
             .show(ui, |ui| {
-                if prepared && let Some(mut integration) = self.panel_runtime.take() {
+                if !touch_ui
+                    && prepared
+                    && let Some(mut integration) = self.panel_runtime.take()
+                {
                     let result = if integration.production.is_some() {
                         // Content commands still see the true full-domain geometry
                         // while the runtime and mutable content are borrowed apart.

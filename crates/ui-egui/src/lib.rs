@@ -6783,7 +6783,9 @@ impl SolveApp {
             insert_design_options::show(self, ui.ctx());
             return;
         }
-        if !self.embedded && !self.embed_editor {
+        // Touch UI (Android fork, experimental): full-canvas, no app bar over
+        // the model; Home keeps it so files/settings stay reachable.
+        if !self.embedded && !self.embed_editor && !(crate::prefs::touchpad::touch_ui(ui.ctx()) && !self.home.open) {
             toolbar::app_bar(self, ui);
         }
         app_bar_custom::shield(self, ui.ctx());
