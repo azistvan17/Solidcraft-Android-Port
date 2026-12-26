@@ -4,8 +4,8 @@ What is wrong or missing in the current port release, and what is planned for th
 entry says how to work around it today. Fixed entries move to [Fixed](#fixed) with the release that
 fixed them.
 
-Current: **port 0.69.0a** (upstream's 0.69.0). Next:
-**0.69.0b**, or the next upstream release's **a**, if upstream releases
+Current: **port 0.72.1a** (upstream's 0.72.1). Next:
+**0.72.1b**, or the next upstream release's **a**, if upstream releases
 first. See also [android-vs-upstream.md](android-vs-upstream.md) for what upstream has that the port
 doesn't, and the reverse.
 
@@ -33,9 +33,7 @@ doesn't, and the reverse.
 | **A plugin runs only from a folder named after its id.** Gears 0.10.0's zip unpacks to `gears-0.10.0`; an agent that runs it from there (`plugin.inspect`) is refused until it is renamed `gears`. Installing through Settings › Plugins isn't affected. | Android emulator, 0.48.1a | Rename the folder to the plugin's id | Upstream's rule: suggest the plugin ship its folder under its id |
 | **On Adreno GPUs bodies are built on the CPU.** Upstream 0.40's GPU tessellation shader crashes Qualcomm's compiler, so the port skips it there. Showing a large design can take longer than it would on the GPU. | Galaxy Z Fold (Adreno 840), 0.40.0-rc.2a | None needed | Report the crash upstream with the shader; turn the GPU back on for Adreno once a driver or shader change avoids it |
 | **Googlebook screens differ.** The app runs on Googlebooks exactly as on other Android devices, since the Android underneath is the same; it was fine on an HP and a Dell XPS Googlebook (0.41.0a). Other models have other resolutions and scaling, which haven't been tried. | HP and Dell XPS Googlebooks, 0.41.0a | If the layout looks wrong, resize the app's window | Report screenshots from other models: [issues](https://github.com/deveshrai/Solidcraft-Android-Port/issues) |
-| **On a phone held upright the isometric view doesn't fit a wide part.** View › Isometric (and an agent's `view.isometric`) leaves a part wider than tall running off both sides of the view; the fit seems to go by the view's height only. | Pixel 9 in portrait, 0.41.0a | Turn the phone sideways, or zoom out with a pinch | Fit by width too, in the port or upstream (check upstream first) |
-| **On a phone held upright a sketch's panel runs off the screen.** The Sketch panel opens beside the Browser and its right side, with Finish, is cut off by the screen's edge. | Pixel 9 in portrait, 0.59.0a | Finish Sketch in the ribbon, or turn the phone sideways | See how upstream lays out panels on narrow windows, and keep the panel on screen |
-| **On a phone held upright the crosshair button is half off the screen**, at the view bar's left edge. It still works. | Pixel 9 in portrait, 0.41.0a | Tap its visible half, or turn the phone sideways | Keep the view bar on screen on narrow views |
+| **On a phone held upright the isometric view doesn't fit a wide part.** View › Isometric (and an agent's `view.isometric`) leaves a part wider than tall running off both sides of the view; the fit seems to go by the view's height only. | Pixel 9 in portrait, 0.41.0a; the emulator, 0.71.0a | The Home button (since 0.71.0a it fits), turn the phone sideways, or zoom out with a pinch | Fit by width too, in the port or upstream (check upstream first) |
 | **A launch that dies in the GPU's driver moves the app to OpenGL ES for good.** The startup guard from 0.30.1a can't tell a crash while compiling a shader from graphics that don't start, so after the Adreno crash above the next launch used OpenGL ES (MSAA 1x) and kept it. | Galaxy Z Fold, the first 0.40.0-rc.2a build | Stop the app in its first quarter-second once (it then goes back to Vulkan), or reinstall | Keep OpenGL ES only when Vulkan failed before the window drew |
 | **Going back to an earlier release needs an uninstall.** Android refuses a lower version code; uninstalling deletes the app's settings and crash reports. Designs saved by 0.41.0a (format 55) don't open in earlier port releases. | Any | Save designs to a device folder first, and keep 0.30.1a copies of anything important | By design for a pre-release |
 | **A tap on a dialog's OK can also select in the view.** With the crosshair button on, tapping **OK** in the Extrude window (opened by Press Pull on a screw head) closed it and then selected the face of the body behind it, as if the tap went through. Enter in the value field instead did not. | Galaxy Tab, 0.28.0a | Confirm with Enter, or tap empty space after | Find whether the closing tap reaches the view, and stop it there |
@@ -53,6 +51,7 @@ solidcore, and they haven't been checked there yet.
 
 | Issue | Work-around today | Plan |
 |---|---|---|
+| **A theme that blurs what is behind the panels shows no blur.** Upstream 0.72 moved the blur to a new window layer that the Android app doesn't use yet. From reading the code; not tried. None of the built-in themes blur, so only a theme of your own can be affected. | A theme without blur | Move the app to upstream's new window layer (`crates/window-gpu`), which also ends the port's own copy of the old one ([android-sync.md](android-sync.md)) |
 | **The on-screen keyboard covers the lower half of the screen**; the app doesn't move above it, so a field low in a dialog is typed into blind. | Hide the keyboard with its ⌄ key to see the result; a hardware keyboard avoids it | Resize the window above the keyboard |
 | **No autosave recovery.** If Android ends the app in the background, unsaved work is lost. | Save often (Ctrl+S on a design opened from a file writes back to it) | Upstream's recovery folder on Android, offered at the next start |
 | **No code mode for agents.** Upstream 0.67's `run_script` (an agent's TypeScript program, run on QuickJS) isn't in the Android app: QuickJS's Rust bindings (`rquickjs-sys`) have no Android build, so a call answers that it isn't available. | Send the commands one at a time, or as one batch (`batch`), as before 0.67 | Generate `rquickjs-sys` bindings for Android's targets, or build them in the port, and turn code mode on |
@@ -68,6 +67,9 @@ solidcore, and they haven't been checked there yet.
 These come with upstream's code and fail the same way on a clean upstream checkout. They are
 reported or left to upstream, not patched in the port, so merges stay clean.
 
+- **Seen from below, a part is almost black** in the 3D view's new look (upstream 0.71,
+  [#36733](https://github.com/tangency-labs/solidcraft/issues/36733)). Work-around:
+  Settings › Graphics › 3D look › **Classic**.
 - **Each modelled thread in a part takes longer than the one before**, since upstream 0.60.1: the
   cassette's five tapped holes take 5.8, 10.6, 15.3, 19.6 and 23.3 s on a Pixel 9 (0.59.0a: 4 to
   4.8 s each), and the whole cassette 163 s against 108 s
@@ -127,6 +129,15 @@ reported or left to upstream, not patched in the port, so merges stay clean.
 
 | Issue | Fixed in |
 |---|---|
+| Letting go of a dragged part froze the app for seconds in an assembly with many cuts ([#26](https://github.com/deveshrai/Solidcraft-Android-Port/issues/26)) | 0.72.1a: computed in the background, with a progress bar; seen on the emulator ([android-0721a-test.md](android-0721a-test.md)) |
+| On a phone held upright the crosshair button was half off the screen; sideways, in a sketch, it covered a button of the Sketch panel | 0.71.0a: it takes the first free place around the view bar; seen on the emulator at a phone's size ([android-0710a-test.md](android-0710a-test.md)) |
+| On a phone held upright the Sketch panel ran off the screen, with its Finish button | 0.71.0a: upstream's new layout for small windows; seen on the emulator at a phone's size ([android-0710a-test.md](android-0710a-test.md)) |
+| A quick tap (under about 0.12 s) on the crosshair button did nothing | 0.71.0a ([android-0710a-test.md](android-0710a-test.md)) |
+| Without Android's file picker, Save As couldn't give a file another name ([#25](https://github.com/deveshrai/Solidcraft-Android-Port/issues/25)), and the message saying where the file went looked like an error, in English only | 0.69.2b: a name box, and an ordinary, translated message ([android-0692b-test.md](android-0692b-test.md)) |
+| A quick finger drag on a Move arrow turned the view instead of moving the part ([#23](https://github.com/deveshrai/Solidcraft-Android-Port/issues/23)): the arrow only takes a press once the pointer is known to be over it, and a finger's press and first moves came in one frame | 0.69.2a: the press gets a frame of its own ([android-0692a-test.md](android-0692a-test.md)) |
+| After a finger's drag on a Move arrow, the next tap made the part jump: the drag wasn't ended when the finger lifted (upstream's code, on a touchscreen) | 0.69.2a |
+| Saving failed where Android's file picker (the Files app) is missing or turned off, as in some work profiles ([#24](https://github.com/deveshrai/Solidcraft-Android-Port/issues/24)) | 0.69.2a: saved to Download/SolidCraft, with a message; Open and Import say the picker is missing |
+| With a pen in use, a finger's drag during a sketch tool did nothing instead of turning the view | 0.69.2a |
 | A STEP file too big for the phone's memory closed the app partway through the import (a 476 MB file on a Honor Magic V5, [#21](https://github.com/deveshrai/Solidcraft-Android-Port/issues/21)); upstream only warns, since a computer can fall back on swap | 0.69.0a: refused before it is read, naming the memory it needs and what the device can spare |
 | A finger covered the point it was placing in a sketch tool ([#3](https://github.com/deveshrai/Solidcraft-Android-Port/issues/3)) | 0.69.0a: a lens above the finger shows the spot magnified; slide to aim, lift to place |
 | A finger's long press could only open Select Other ([#19](https://github.com/deveshrai/Solidcraft-Android-Port/issues/19)) | 0.69.0a: Preferences › Pen & Touch › A finger's long press: Select Other, Search Commands or the wheel |

@@ -5,6 +5,10 @@ until the next upstream release (0.24.0a, then 0.24.0b…). APKs:
 [releases](https://github.com/deveshrai/Solidcraft-Android-Port/releases). What is still wrong or
 missing: [android-known-issues.md](android-known-issues.md).
 
+- [0.72.1a](#0721a): upstream 0.72.0 and 0.72.1 (3D Blend Curve, tangent Draft, many modelling fixes); letting go of a dragged part no longer freezes the app ([#26](https://github.com/deveshrai/Solidcraft-Android-Port/issues/26)); keep a copy of a design before you save it in this version
+- [0.71.0a](#0710a): upstream 0.70.0 and 0.71.0 (a new look for the 3D view, T-spline surfaces, Full Round fillets, custom thread sizes); keep a copy of a design before you save it in this version
+- [0.69.2b](#0692b): without Android's file picker, saving asks for a file name first ([#25](https://github.com/deveshrai/Solidcraft-Android-Port/issues/25))
+- [0.69.2a](#0692a): upstream 0.69.1 and 0.69.2 (the 3D view opens faster); a quick finger drag takes the Move arrows, and the part stays where you left it ([#23](https://github.com/deveshrai/Solidcraft-Android-Port/issues/23)); saving works on a device without Android's file picker ([#24](https://github.com/deveshrai/Solidcraft-Android-Port/issues/24))
 - [0.69.0a](#0690a): upstream 0.69.0 (welds, Edit Face, faster threads); a lens above a finger in sketch tools ([#3](https://github.com/deveshrai/Solidcraft-Android-Port/issues/3)); a choice for a finger's long press ([#19](https://github.com/deveshrai/Solidcraft-Android-Port/issues/19)); STEP files too big for the phone are refused, not a crash ([#21](https://github.com/deveshrai/Solidcraft-Android-Port/issues/21))
 - [0.68.0b](#0680b): a quick finger tap on a ribbon group's name opens its list again ([#20](https://github.com/deveshrai/Solidcraft-Android-Port/issues/20))
 - [0.68.0a](#0680a): upstream 0.68.0 (Forms, Parting Draft, reference images in the view); with a finger, Enter on the number pad moves to the next empty value box ([#17](https://github.com/deveshrai/Solidcraft-Android-Port/issues/17))
@@ -39,6 +43,116 @@ missing: [android-known-issues.md](android-known-issues.md).
 - [0.23.0a](#0230a): gears, upstream 0.23.0
 - [0.22.0a](#0220a): helical B-rep threads, upstream 0.22.0
 - [0.21.0a](#0210a): the first lettered release, upstream 0.21.0
+
+## 0.72.1a
+
+**Before you update: keep a copy of a design before you save it in 0.72.1a.** The design format is
+now 101 (0.71.0a wrote 100): an earlier release warns when it opens the newer file, and something
+may be missing. From upstream's **Known problems**
+([0.72.1](https://github.com/tangency-labs/solidcraft/releases/tag/v0.72.1),
+[0.72.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.72.0)), fixed in upstream's
+0.73.0, which the next port release will bring:
+
+- Sketches on a converted mesh in a design from 0.71 or older can go wrong
+  ([#40036](https://github.com/tangency-labs/solidcraft/issues/40036)): don't save over the old file.
+- Undo right after opening a design can bring back a second copy of a body
+  ([#40040](https://github.com/tangency-labs/solidcraft/issues/40040)): Redo before you save.
+- Splitting a bent sheet metal part can go wrong
+  ([#37506](https://github.com/tangency-labs/solidcraft/issues/37506)).
+
+**On Android:**
+
+- **Letting go of a dragged part no longer freezes the app** ([#26](https://github.com/deveshrai/Solidcraft-Android-Port/issues/26)). In an assembly
+  with joints and many cuts, the app stood still for seconds each time a dragged part was let go. It
+  now computes in the background: the part stays where you left it, a progress bar shows with a
+  Cancel, and you can go on turning the view. On the reporter's gearbox, on the emulator, a tap
+  right after letting go waited 4.6 s before and 0.4 s now
+  ([the test](android-0721a-test.md)). The computing itself takes as long as it did.
+- **Undo pressed while a move computes** waits, then takes back that move.
+- The fix is offered to upstream too ([#40501](https://github.com/tangency-labs/solidcraft/pull/40501)).
+
+**Upstream 0.72.0 and 0.72.1.** The highlights:
+
+- **New:** 3D Blend Curve, a **Tangent** choice in Draft, loft sections from 3D sketches,
+  expressions in Edit Face, text in sketch groups, and more control over a Form's Bridge.
+- **Fixed:** a tapered Extrude could give a wrong part without a message in 0.70 and 0.71 (port
+  0.71.0a too): **check designs made with one**. Also Offset Face, Thicken, sheet metal, Shell, STEP,
+  Fillet, Chamfer and Patch.
+- **Faster:** Delete Face, Surface Loft and Revolve.
+- **Changed behaviour:** Split Body on sheet metal with an angled plane leaves two blanks with square
+  edges and a gap.
+
+## 0.71.0a
+
+**Before you update: keep a copy of a design before you save it in 0.71.0a.** The design format is
+now 100 (0.69.2b wrote 98): an earlier release warns when it opens the newer file, and something
+may be missing. A few tools can give a wrong part without a warning: read upstream's **Known
+problems** for [0.71.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.71.0) and
+[0.70.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.70.0).
+
+**Upstream 0.70.0 and 0.71.0.** The port waited for 0.71.0, as 0.70.0 didn't open very large designs
+saved by earlier versions. The highlights:
+
+- **A new look for the 3D view:** softer studio light, a satin metal finish, lighter edge lines and
+  shading in corners. The look of before is **Classic**, under Settings › Graphics › 3D look. The
+  corner shading (Ambient occlusion) is now on for everyone; on a design that draws slowly the view
+  leaves it out while it moves.
+- **Modelling:** T-spline surfaces that attach to a body's edges, a fillet between faces and a Full
+  Round, patterns of picked faces, flat chamfer corners, thread sizes saved under a name, a pivot
+  point for Move's Rotate, lofts whose sections can be reordered.
+- **Files:** GD&T and dimensions in STEP files, and STEP parts stored as triangles.
+- **Changed behaviour:** some sheet metal corners and cuts come out differently, and a Join that
+  would lose part of a body is refused. Upstream's notes say which designs to check.
+
+**On Android:**
+
+- The view draws with the new shading on devices that use OpenGL ES; without a fix it stayed empty.
+- On a phone the toolbar's tools fold behind their tabs, and a finger opens them.
+- On a phone the crosshair button is no longer half off the screen or over the Sketch panel's
+  buttons, and it takes a quick tap.
+- The rest is as it was: a finger takes the Move arrows, the lens, saving without the Files app.
+
+Tested on the Android emulator, at a tablet's and a phone's size, not yet on a real device
+([the test](android-0710a-test.md)). If the view feels slow on yours, turn off **Ambient occlusion**
+or choose **Classic** under Settings › Graphics, and please [tell us](https://github.com/deveshrai/Solidcraft-Android-Port/issues).
+
+## 0.69.2b
+
+**A name box where there is no file picker** ([#25](https://github.com/deveshrai/Solidcraft-Android-Port/issues/25)). On a device or in a work
+profile without the Files app, 0.69.2a saved to **Download/SolidCraft** under the design's own name,
+so Save As couldn't give a copy another name. Now Save As, a design's first save and every export
+ask for the file name first and show where the file goes. Save still updates the same file without
+asking. A name already in the folder is kept: Android numbers the new file.
+
+The message that says where the file was saved looked like an error and was only in English. It is
+now an ordinary message in the app's language, and so is the one that says the picker is missing
+(in English, German, Japanese, Korean, Chinese and Russian).
+
+With the file picker, nothing changes. Upstream and the design format are the same as in 0.69.2a.
+
+## 0.69.2a
+
+**Upstream 0.69.1 and 0.69.2**: the 3D view opens sooner after the weld textures of 0.69.0 slowed
+it down, the textures are back as pictures over the beads, and a butt weld on the end of a bent
+channel runs round its bends again. Upstream's notes:
+[0.69.1](https://github.com/tangency-labs/solidcraft/releases/tag/v0.69.1),
+[0.69.2](https://github.com/tangency-labs/solidcraft/releases/tag/v0.69.2).
+
+**Dragging a part's arrows with a finger** ([#23](https://github.com/deveshrai/Solidcraft-Android-Port/issues/23)). In Move, a quick drag on an arrow often
+turned the view instead of moving the part, and after a drag that did work, the next tap anywhere
+could make the part jump. Now the arrow takes the finger however quick the drag is, and the part
+stays where you let go. A tap on empty space then applies the Move, as OK does (upstream's own
+behaviour for fingers and pens).
+
+**Saving without Android's file picker** ([#24](https://github.com/deveshrai/Solidcraft-Android-Port/issues/24)). On a device or in a work profile where the
+Files app is missing or turned off, saving failed. Now the design, or an export, is saved to
+**Download/SolidCraft**, and a message says where. Save then keeps writing to the same file. Open
+and Import still need the Files app, and say so.
+
+**With a pen in use, a finger turns the view during a sketch tool**, as upstream has it; the port's
+one-finger selection box in sketches got in the way.
+
+The design format is unchanged: 0.69.2a and 0.69.0a open each other's designs.
 
 ## 0.69.0a
 

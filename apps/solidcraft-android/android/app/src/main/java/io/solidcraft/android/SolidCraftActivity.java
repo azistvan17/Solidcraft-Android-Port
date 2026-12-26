@@ -1,19 +1,23 @@
 package io.solidcraft.android;
 
 import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.window.OnBackInvokedDispatcher;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -39,7 +43,8 @@ import java.util.regex.Pattern;
  * Rust calls pickOpen/pickSave/copyTo and polls takeResult for what came of them (a thread of its
  * waits in waitForResult to wake the window, which draws nothing while idle); each result is
  * {kind, ...}: {"picked", uri, name}, {"cancelled"}, {"opened", path}, {"copied", path},
- * {"error", message}, {"back"}.
+ * {"error", message}, {"name", folder} (no picker: ask for a name, then call saveToDownloads),
+ * {"no_picker"}, {"notice", uri, path}, {"back"}.
  *
  * Back (the gesture or the key) never finishes the activity: it is handed to Rust as {"back"},
  * which closes what is open (as Escape) or asks for toBackground(). Finishing the activity would
@@ -48,6 +53,14 @@ import java.util.regex.Pattern;
 public class SolidCraftActivity extends NativeActivity {
     private static final int OPEN = 1;
     private static final int SAVE = 2;
+    /** Where a save goes when there is no file picker. */
+    private static final String DOWNLOADS = Environment.DIRECTORY_DOWNLOADS + "/SolidCraft";
+    /**
+     * The request the picker's answer is awaited for: OPEN or SAVE in the low two bits, a count
+     * above them. A start nothing can handle throws and also answers "cancelled" later, which must
+     * not end what replaced it (#24). UI thread only.
+     */
+    private int awaited;
 
     /** Copies run here, one at a time and in order, off the UI thread. */
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -235,7 +248,13 @@ public class SolidCraftActivity extends NativeActivity {
             i.setType("*/*");
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            start(i, OPEN);
+            try {
+                ask(i, OPEN);
+            } catch (RuntimeException e) {
+                // Not ACTION_GET_CONTENT instead: without the system's file picker, Android's
+                // photo picker takes it and starts itself until Android ends this task (#24).
+                noPicker(e);
+            }
         });
     }
 
@@ -247,22 +266,74 @@ public class SolidCraftActivity extends NativeActivity {
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType(mime);
             i.putExtra(Intent.EXTRA_TITLE, name);
-            start(i, SAVE);
+            try {
+                ask(i, SAVE);
+            } catch (ActivityNotFoundException e) {
+                // From Android 10 on, a new file in Download needs no permission.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    noPicker(e);
+                } else {
+                    post(new String[] {"name", DOWNLOADS});
+                }
+            } catch (RuntimeException e) {
+                noPicker(e);
+            }
         });
     }
 
-    private void start(Intent i, int request) {
+    private void ask(Intent i, int kind) {
+        // Request codes are 16 bits.
+        int request = ((awaited >> 2) + 1 & 0x3fff) << 2 | kind;
+        awaited = request;
         try {
             startActivityForResult(i, request);
         } catch (RuntimeException e) {
-            post(new String[] {"error", "No document picker: " + e.getMessage()});
-            post(new String[] {"cancelled"});
+            awaited = request & ~3;
+            throw e;
         }
+    }
+
+    private void noPicker(RuntimeException e) {
+        if (e instanceof ActivityNotFoundException) {
+            post(new String[] {"no_picker"});
+            return;
+        }
+        post(new String[] {"error", "No document picker: " + e.getMessage()});
+        post(new String[] {"cancelled"});
+    }
+
+    /**
+     * Save where no system file picker can ask (a work profile can lack it, #24): a new document
+     * in Download/SolidCraft, under the name the app asked for. Android numbers a name already
+     * there, so nothing is replaced.
+     */
+    public void saveToDownloads(String name, String mime) {
+        io.execute(() -> {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, DOWNLOADS);
+            try {
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (uri == null) {
+                    throw new IllegalStateException("Android made no file");
+                }
+                String got = displayName(uri);
+                post(new String[] {"picked", uri.toString(), got});
+                post(new String[] {"notice", uri.toString(), DOWNLOADS + "/" + got});
+            } catch (RuntimeException e) {
+                post(new String[] {"error", "Can't save to " + DOWNLOADS + ": " + e.getMessage()});
+                post(new String[] {"cancelled"});
+            }
+        });
     }
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request != awaited) {
+            return;
+        }
         Uri uri = data == null ? null : data.getData();
         if (result != RESULT_OK || uri == null) {
             post(new String[] {"cancelled"});
@@ -280,7 +351,7 @@ public class SolidCraftActivity extends NativeActivity {
                 // Access lasts until the app ends.
             }
         }
-        if (request == SAVE) {
+        if ((request & 3) == SAVE) {
             uri = keepExtension(uri, saveName);
         }
         post(new String[] {"picked", uri.toString(), displayName(uri)});

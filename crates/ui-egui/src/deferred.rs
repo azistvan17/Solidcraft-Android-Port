@@ -13,7 +13,8 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138).
+//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
+//! frame stays shown until then ([`crate::joint_drag::Released`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -199,9 +200,11 @@ impl ChatJobs {
 pub struct DocJobs {
     deferred: Option<Deferred>,
     queue: Vec<(String, Value, u64)>,
+    redefine_after_finish: Option<(u64, u64, u64)>,
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
+    released: Option<crate::joint_drag::Released>,
     pub(crate) chat_jobs: ChatJobs,
 }
 
@@ -314,6 +317,27 @@ fn replaced_by_a_later_one(id: &str) -> bool {
     id == "timeline.roll_to"
 }
 
+impl DocJobs {
+    /// Whether a part drag's release still computes for this design behind another tab.
+    pub(crate) fn has_release(&self) -> bool {
+        self.released.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_release(&mut self, released: Option<crate::joint_drag::Released>, job: Option<Deferred>) {
+        self.released = released;
+        self.deferred = job;
+    }
+
+    /// Take a part drag's release out of these jobs, its computation dropped.
+    pub(crate) fn take_release(&mut self) -> Option<crate::joint_drag::Released> {
+        let released = self.released.take()?;
+        self.deferred.take_if(|job| released.is(job.serial));
+        self.queue.retain(|(_, _, serial)| !released.is(*serial));
+        Some(released)
+    }
+}
+
 impl SolveApp {
     /// Swap the active design's [`DocJobs`] for `incoming`, the jobs of the design taking its
     /// place, and hand back the outgoing ones.
@@ -321,11 +345,22 @@ impl SolveApp {
         DocJobs {
             deferred: std::mem::replace(&mut self.deferred, incoming.deferred),
             queue: std::mem::replace(&mut self.deferred_queue, incoming.queue),
+            redefine_after_finish: std::mem::replace(&mut self.redefine_after_finish, incoming.redefine_after_finish),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
+            released: std::mem::replace(&mut self.released, incoming.released),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
+    }
+
+    /// [`DocJobs::take_release`] for the design shown.
+    pub(crate) fn take_release(&mut self) -> Option<crate::joint_drag::Released> {
+        crate::joint_drag::hide_released(self);
+        let released = self.released.take()?;
+        self.deferred.take_if(|job| released.is(job.serial));
+        self.deferred_queue.retain(|(_, _, serial)| !released.is(*serial));
+        Some(released)
     }
 
     /// The active design's revision moved from `before` to `after` only to refresh the views
@@ -350,6 +385,11 @@ impl SolveApp {
     /// never finish a different sketch that was opened while it computed.
     pub(crate) fn take_sketch_exit(&mut self) -> Option<String> {
         let is_exit = |id: &str| matches!(id, "sketch.finish" | "sketch.cancel");
+        // An exit in progress has already left the queue. Drop the plane request
+        // only when this call actually supersedes its pending Finish.
+        if self.redefine_after_finish.is_some_and(|(serial, _, _)| self.heavy_waiting(serial)) {
+            self.redefine_after_finish = None;
+        }
         let pending = self.deferred.as_ref().filter(|job| is_exit(&job.command.0)).map(|job| job.command.0.clone());
         if pending.is_some() {
             self.deferred = None;
@@ -357,6 +397,12 @@ impl SolveApp {
         let queued = self.deferred_queue.iter().find(|(id, _, _)| is_exit(id)).map(|(id, _, _)| id.clone());
         self.deferred_queue.retain(|(id, _, _)| !is_exit(id));
         pending.or(queued)
+    }
+
+    /// Undo or Redo (`id`) from its keys or its button. While a command computes off the window
+    /// thread it waits its turn, so it takes back that command and not the step before it.
+    pub(crate) fn undo_or_redo(&mut self, id: &str) {
+        drop(if self.deferred.is_some() { self.run_heavy(id, serde_json::json!({})) } else { self.run(id, serde_json::json!({})) });
     }
 
     /// Run a command that may recompute much of the history, off the window thread when it takes
@@ -419,6 +465,7 @@ impl SolveApp {
         evaluated: Option<&solidcraft_engine::Evaluated>,
         kept: Option<std::sync::Arc<solidcraft_engine::doc::KeptResults>>,
     ) -> Result<Value, String> {
+        crate::joint_drag::hide_released(self);
         if let Some(evaluated) = evaluated {
             self.session.prime(evaluated);
         }
@@ -440,11 +487,18 @@ impl SolveApp {
         started.into_iter().flatten().reduce(f64::min)
     }
 
+    /// Since when the "Computing" toast has had work to show: [`SolveApp::computing_since`]'s, or
+    /// Check Drawing's, which holds no command back.
+    pub(crate) fn computing_shown_since(&self) -> Option<f64> {
+        self.computing_since().into_iter().chain(self.drawing_check.as_ref().map(|check| check.started)).reduce(f64::min)
+    }
+
     /// Whether the "Computing" toast can stop what it waits for (#8266): a history command or a
     /// delete's check computing off the window thread. A feature edit applying has its own
     /// dialog, with its own Cancel.
     pub fn can_cancel_computing(&self) -> bool {
         self.deferred.is_some()
+            || self.drawing_check.is_some()
             || self.delete_check.is_some()
             || self.start_after_roll.is_some()
             || self.sketch_refreshes.get(&self.session.uid).is_some_and(|job| !job.progress.is_cancelled())
@@ -457,8 +511,10 @@ impl SolveApp {
     /// feature is applying).
     pub fn cancel_computing(&mut self) {
         crate::sketch_view::cancel_refresh(self);
+        crate::drawing_check_job::cancel(self);
         self.deferred = None;
         self.deferred_queue.clear();
+        self.redefine_after_finish = None;
         self.delete_check = None;
         if let Some(d) = self.params.as_mut() {
             d.close_after_apply = false;
@@ -527,10 +583,55 @@ impl SolveApp {
         }
     }
 
+    fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
+        crate::dim_view::heavy_finished(self, serial, result);
+        crate::joint_drag::heavy_finished(self, serial, result);
+        self.finish_plane_change(serial, result);
+    }
+
+    /// A file being read, picked or written, during which no command runs ([`Self::run`]).
+    fn file_operation_runs(&self) -> bool {
+        self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
+    }
+
+    /// Run the command computing as the operation `serial` now, waiting for the rest of its
+    /// evaluation: for what can't go on without it.
+    pub(crate) fn finish_heavy(&mut self, serial: u64) {
+        // It would be refused now, and lands once the file operation is over.
+        if self.file_operation_runs() {
+            return;
+        }
+        let Some(mut job) = self.deferred.take_if(|job| job.serial == serial) else { return };
+        // A design changed meanwhile was evaluated for nothing: the command computes here.
+        if job.revision == self.session.revision && !job.finished() {
+            // The browser's page can't wait for its worker.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                job.evaluated = Some(job.done.recv().ok().flatten());
+            }
+        }
+        let (id, params) = std::mem::take(&mut job.command);
+        let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        self.heavy_finished(serial, &r);
+        let outcome = match r {
+            Ok(_) => crate::operations::Outcome::Done,
+            Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, &e)),
+        };
+        crate::operations::ended(self, &format!("history:{serial}"), outcome);
+    }
+
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
+        crate::joint_drag::forget_dropped(self);
+        // A drag's release would be refused while a file dialog is open or a file is read or
+        // written, and its part go back: it lands after, or before the save that follows.
+        if self.released.as_ref().is_some_and(|r| self.deferred.as_ref().is_some_and(|job| r.is(job.serial))) && self.file_operation_runs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -544,7 +645,8 @@ impl SolveApp {
                     // The design changed meanwhile: computed again for the design as it is now.
                     let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
-                        crate::dim_view::heavy_finished(self, job.serial, &r);
+                        crate::joint_drag::hide_released(self);
+                        self.heavy_finished(job.serial, &r);
                     }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
@@ -555,7 +657,7 @@ impl SolveApp {
                     if let Some(params) = param_changes {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
                     }
-                    crate::dim_view::heavy_finished(self, job.serial, &r);
+                    self.heavy_finished(job.serial, &r);
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -582,7 +684,7 @@ impl SolveApp {
                 crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
             }
             if !self.heavy_waiting(serial) {
-                crate::dim_view::heavy_finished(self, serial, &r);
+                self.heavy_finished(serial, &r);
             }
         }
         if self.deferred.is_none()

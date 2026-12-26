@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use jni::objects::{JObject, JObjectArray, JString};
 use jni::refs::Global;
 use jni::{Env, JValue, JavaVM, jni_sig, jni_str};
+use solidcraft_ui_egui::save_name::{self, Answer as NameAnswer, SaveName};
 use solidcraft_ui_egui::{FilePickerFuture, SolveApp};
 
 use crate::names::{file_name, mime, save_name};
@@ -71,6 +72,15 @@ pub struct Documents {
     active: Instant,
     /// Errors to show in the status bar.
     messages: Vec<String>,
+    /// The name box, when there is no picker to ask for a name (#25).
+    naming: Option<SaveName>,
+    /// Something had no picker to choose a file with: to say so.
+    no_picker: bool,
+    /// Where a save went when there was no picker to ask (#24): its URI and the path to show once
+    /// the document is written.
+    notice: Option<(String, String)>,
+    /// The path to show now.
+    saved_to: Option<String>,
     /// Back presses not handled yet.
     backs: crate::back::Backs,
 }
@@ -134,6 +144,10 @@ impl Documents {
             checked: Instant::now(),
             active: Instant::now(),
             messages: Vec::new(),
+            naming: None,
+            no_picker: false,
+            notice: None,
+            saved_to: None,
             backs: crate::back::Backs::default(),
         };
         docs.load_links();
@@ -254,6 +268,51 @@ impl Documents {
         for m in self.messages.drain(..) {
             app.set_status(m, true);
         }
+        if std::mem::take(&mut self.no_picker) {
+            save_name::no_picker(app);
+        }
+        if let Some(path) = self.saved_to.take() {
+            save_name::saved(app, &path);
+        }
+    }
+
+    /// The name box of a save without a picker. Drawn after the app's UI, whose input waits for
+    /// the picker's answer.
+    pub fn show(&mut self, app: &SolveApp, ctx: &egui::Context) {
+        match self.naming.as_mut().and_then(|n| n.show(app, ctx)) {
+            Some(NameAnswer::Save(name)) => {
+                self.naming = None;
+                self.call("save", move |env, activity| {
+                    let mime = string(env, mime(&name))?;
+                    let name = string(env, &name)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("saveToDownloads"),
+                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                        &[JValue::Object(&name), JValue::Object(&mime)],
+                    )?;
+                    Ok(())
+                });
+            }
+            Some(NameAnswer::Cancel) => self.cancel_name(),
+            None => return,
+        }
+        // The app takes the answer in its next frame.
+        ctx.request_repaint();
+    }
+
+    fn cancel_name(&mut self) {
+        self.naming = None;
+        self.answer(None);
+    }
+
+    /// Back with the name box open: whether it closed it.
+    pub fn back_closes(&mut self) -> bool {
+        let open = self.naming.is_some();
+        if open {
+            self.cancel_name();
+        }
+        open
     }
 
     fn take_result(&self) -> Option<Vec<String>> {
@@ -281,6 +340,15 @@ impl Documents {
         match field(0) {
             "picked" => self.picked(field(1), field(2)),
             "cancelled" => self.answer(None),
+            "name" => {
+                if let Some(asked) = self.pick.as_ref().and_then(|p| p.name.as_deref()) {
+                    self.naming = Some(SaveName::new(asked, field(1), |typed, asked| save_name(&file_name(typed), asked)));
+                }
+            }
+            "no_picker" => {
+                self.no_picker = true;
+                self.answer(None);
+            }
             "back" => self.backs.press(Instant::now()),
             "opened" => {
                 let path = PathBuf::from(field(1));
@@ -298,6 +366,9 @@ impl Documents {
                 let path = PathBuf::from(field(1));
                 if let Some(l) = self.links.iter_mut().find(|l| l.path == path) {
                     l.copying = false;
+                    if let Some((_, m)) = self.notice.take_if(|(uri, _)| *uri == l.uri) {
+                        self.saved_to = Some(m);
+                    }
                 }
             }
             "error" => {
@@ -310,6 +381,7 @@ impl Documents {
                 }
                 self.messages.push(field(1).to_string());
             }
+            "notice" => self.notice = Some((field(1).to_string(), field(2).to_string())),
             other => log::warn!("documents: unknown result {other}"),
         }
     }

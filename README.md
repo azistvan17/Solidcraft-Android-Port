@@ -26,6 +26,14 @@ Everything else is upstream's, unchanged: the sketcher and solver, every feature
 exact modelled threads, and since 0.41 **plugins**, the first of them
 [SolidCraft Gears](https://github.com/bherbruck/solidcraft-gears), an involute gear generator.
 
+**New in 0.72.1a:** upstream's 0.72.0 and 0.72.1 (3D Blend Curve, tangent Draft, many modelling fixes); letting go of a dragged part no longer freezes the app while a big design computes ([#26](https://github.com/deveshrai/Solidcraft-Android-Port/issues/26)). **Keep a copy of a design before you save it in this version**, and see [what's new](docs/android-whats-new.md#0721a).
+
+**New in 0.71.0a:** upstream's 0.70.0 and 0.71.0: a new look for the 3D view (the old one is Classic, under Settings › Graphics), T-spline surfaces, Full Round fillets and more. **Keep a copy of a design before you save it in this version**, and see [what's new](docs/android-whats-new.md#0710a).
+
+**New in 0.69.2b:** without Android's file picker, saving asks for a file name first ([#25](https://github.com/deveshrai/Solidcraft-Android-Port/issues/25)).
+
+**New in 0.69.2a:** upstream's 0.69.2 (the 3D view opens faster); a quick finger drag takes the Move arrows, and the part stays where you left it ([#23](https://github.com/deveshrai/Solidcraft-Android-Port/issues/23)); saving works without Android's file picker ([#24](https://github.com/deveshrai/Solidcraft-Android-Port/issues/24)).
+
 **New in 0.69.0a:** upstream's 0.69.0 (every weld type as a solid bead, Edit Face, faster threads); in a sketch tool a lens above your finger shows where a point lands ([#3](https://github.com/deveshrai/Solidcraft-Android-Port/issues/3)); a finger's long press can open Search Commands or the wheel ([#19](https://github.com/deveshrai/Solidcraft-Android-Port/issues/19)); a STEP file too big for the phone's memory is refused instead of closing the app ([#21](https://github.com/deveshrai/Solidcraft-Android-Port/issues/21)).
 
 **New in 0.68.0b:** a quick finger tap on a ribbon group's name opens its list again ([#20](https://github.com/deveshrai/Solidcraft-Android-Port/issues/20)).
@@ -167,7 +175,7 @@ Every other package (ARM64, Snap, Flatpak, .deb, .rpm, portable) is on the [down
 - **Weldments:** frame members from a profile library, gussets, end caps, copes and welds.
 - **Assemblies:** joints, gears and cams, motion studies, interference checks, exploded views and a bill of materials.
 - **Drawings:** views, sections, dimensions, balloons and title blocks, out to PDF, SVG, PNG or DXF.
-- **Files:** STEP, IGES, 3MF, STL, OBJ, glTF and OpenUSD in and out; FreeCAD and Rhino files in; URDF out for robotics.
+- **Files:** STEP, IGES, 3MF, STL, OBJ, SprutCAM OSD, glTF and OpenUSD in and out; FreeCAD and Rhino files in; URDF out for robotics.
 - **3D printing:** Send to Slicer in one click.
 - **Rendering:** product images with materials, studio lights and HDR environments.
 - **AI agents:** a built-in MCP server and an Agent chat panel for the agent or model you choose.
