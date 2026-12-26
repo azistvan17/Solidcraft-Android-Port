@@ -340,6 +340,7 @@ pub(crate) mod edge_detail;
 mod file_load_ui_tests;
 #[cfg(test)]
 mod fillet_spline_handle_tests;
+mod finger_hold;
 pub(crate) mod import_report;
 #[cfg(test)]
 mod joint_drive_ahead_tests;
@@ -443,6 +444,7 @@ mod rule_editor;
 mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
+pub mod save_name;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
@@ -549,6 +551,8 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+mod touch_loupe;
+mod touch_pick;
 pub mod tspline_edit;
 mod tspline_rim;
 use solidcraft_ui_intent as ui_intent;
@@ -1245,6 +1249,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// A part drag's release computing off the window thread ([`joint_drag::Released`]).
+    pub(crate) released: Option<joint_drag::Released>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
@@ -1491,6 +1497,8 @@ pub struct SolveApp {
     /// The synthetic buttons held, one bit per `egui::PointerButton`.
     synthetic_buttons: u8,
     control_rx: Option<Receiver<ControlRequest>>,
+    /// Settings › MCP server, when the host runs one (the Android port); `None` hides the page.
+    pub mcp_server: Option<Box<prefs::mcp_server::McpServerPage>>,
     /// The app's control channel turned on and off from the settings ([`control_switch`]).
     pub control_switch: control_switch::ControlSwitch,
     /// Control requests that change the design, held while a file loads or an agent's design
@@ -1505,6 +1513,8 @@ pub struct SolveApp {
     control_checks_waiting: bool,
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
+    /// A timed batch computed ahead: each step's time there, for its reply (`control_job`).
+    pub(crate) ahead_step_ms: Option<Vec<Option<f64>>>,
     control_joint_drive: control_joint_drive::State,
     /// Deferred `assistant.wait` requests waiting for an Assistant tab to settle or time out (#24085).
     pub(crate) assistant_waits: Vec<agent_chat::bridge::PendingWait>,
@@ -1791,6 +1801,7 @@ impl SolveApp {
             deferred: None,
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),
+            released: None,
             breaking_links: Vec::new(),
             rebuild_queue: Vec::new(),
             start_after_roll: None,
@@ -1905,12 +1916,14 @@ impl SolveApp {
             synthetic_press: false,
             synthetic_buttons: 0,
             control_rx: None,
+            mcp_server: None,
             control_switch: Default::default(),
             agent_chat: Default::default(),
             ai_connect: Default::default(),
             control_held: Default::default(),
             control_checks_waiting: false,
             control_job: None,
+            ahead_step_ms: None,
             control_joint_drive: Default::default(),
             assistant_waits: Vec::new(),
             agent_replies: Vec::new(),
@@ -2492,6 +2505,10 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        // A save or a close takes the design with the part where a release still computing puts it.
+        if id.starts_with("file.") || matches!(id, "doc.open" | "document.close") {
+            joint_drag::land(self);
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -4127,7 +4144,7 @@ impl SolveApp {
         let moving_placements = id == "solid.move"
             && !self.session.selection.is_empty()
             && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
-        if !moving_placements && browser::needs_capture(self, id) && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) {
+        if !moving_placements && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) && browser::asks_capture(self, id) {
             self.tree.capture_prompt = Some(id.to_string());
             return;
         }
@@ -5317,8 +5334,8 @@ impl SolveApp {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
-        if joint_handles::began_on(self).is_some() {
-            // While dragging a Move handle on the GPU motion table, sub-body highlights
+        if joint_handles::began_on(self).is_some() || joint_drag::released_on(self).is_some() {
+            // While dragging a Move handle on the GPU motion table, or while a release computes, sub-body highlights
             // (face/edge/vertex) would stay at the pre-drag pose and force a CPU world rebuild;
             // highlight their whole body instead so it moves with the GPU motion table.
             for item in &mut v {
@@ -6676,13 +6693,20 @@ impl SolveApp {
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let taps = self.pointers.begin_frame(input, &raw.events);
-        // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
-        // to the frame it lifts in; then the old distance comes back. egui uses the same distance
-        // for a double click's nearness, so a pen's double tap gets the room too. The distance is
-        // egui's one setting for its one pointer, so while the pen is down a mouse or finger click
-        // gets it too, and so does anything else that reads it (Select Other's hold-still slop).
-        // Judging the tap from the pen contact's own travel would mean holding back its moves until
-        // it went 12 points, which would make every pen drag start late.
+        self.pen_tap_room(ctx);
+        pen_buttons::apply(self, raw);
+        self.raw_input_hook_with_taps(ctx, raw, taps);
+    }
+
+    /// A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
+    /// to the frame it lifts in; then the old distance comes back. egui uses the same distance
+    /// for a double click's nearness, so a pen's double tap gets the room too. The distance is
+    /// egui's one setting for its one pointer, so while the pen is down a mouse or finger click
+    /// gets it too, and so does anything else that reads it (Select Other's hold-still slop).
+    /// Judging the tap from the pen contact's own travel would mean holding back its moves until
+    /// it went 12 points, which would make every pen drag start late. Read after
+    /// [`input_sources::Pointers::begin_frame`].
+    fn pen_tap_room(&mut self, ctx: &egui::Context) {
         let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
         self.tip_pressing = after;
         match (pressing, self.click_dist_before_pen) {
@@ -6698,8 +6722,28 @@ impl SolveApp {
             }
             _ => {}
         }
-        pen_buttons::apply(self, raw);
-        self.raw_input_hook_with_taps(ctx, raw, taps);
+    }
+
+    /// SolidCraft (Android port): take in the platform's raw pointer events without Pencil mode's
+    /// filtering and the pen button jobs; then the usual hook. The Android app calls this before
+    /// each frame. Upstream 0.68 moved its desktop app to `raw_input_hook_with_input` and dropped
+    /// this hook; Android keeps it, as its pen turns the view where those jobs would box-select.
+    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        if input.lost {
+            select_other::cancel_area_chip_touch(self, raw);
+        } else {
+            select_other::area_chip_input(self, raw);
+        }
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
+        let taps = self.pointers.begin_frame(input, &raw.events);
+        // SolidCraft (Android port): a pen's tap gets the web's room to slide here too; without
+        // it a real pen's tap in the Line tool, which slides a few points, drew a short segment.
+        self.pen_tap_room(ctx);
+        pencil::pen_hold_menu(self, ctx, raw);
+        self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
+        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger

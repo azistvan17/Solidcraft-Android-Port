@@ -54,51 +54,58 @@ pub fn shared(ctx: &egui::Context) -> TouchpadPrefsCell {
 }
 
 /// The Touchpad section of the Pen & Touch page. Plain egui controls, English
-/// labels (the fork's touchpad UI is English by the tester's choice).
-pub(super) fn section(ui: &mut egui::Ui) {
-    let cell = cell(ui.ctx());
-    let Ok(mut prefs) = cell.lock() else { return };
-    ui.separator();
-    ui.heading("Touchpad");
-    ui.label("On-screen touchpad islands: opacity, sensitivity and behaviour.");
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("Touchpad opacity");
-        changed |= ui
-            .add(egui::Slider::new(&mut prefs.opacity, 0.2..=1.0).step_by(0.05).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)))
-            .changed();
-    });
-    ui.horizontal(|ui| {
-        ui.label("Sensitivity");
-        changed |= ui.add(egui::Slider::new(&mut prefs.gain, 0.7..=2.4).step_by(0.05)).changed();
-    });
-    ui.horizontal(|ui| {
-        ui.label("Pad size");
-        for (preset, label) in [(0u8, "Small"), (1, "Medium"), (2, "Large")] {
-            if ui.selectable_label(prefs.pad_preset == preset, label).clicked() {
-                prefs.pad_preset = preset;
-                changed = true;
+/// labels (the fork's touchpad UI is English by the tester's choice). With
+/// `scroll` (the pad-edge settings button opened Preferences) the page
+/// scrolls so this section is at the top.
+pub(super) fn section(ui: &mut egui::Ui, scroll: bool) {
+    let section = ui.scope(|ui| {
+        let cell = cell(ui.ctx());
+        let Ok(mut prefs) = cell.lock() else { return };
+        ui.separator();
+        ui.heading("Touchpad");
+        ui.label("On-screen touchpad islands: opacity, sensitivity and behaviour.");
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Touchpad opacity");
+            changed |= ui
+                .add(egui::Slider::new(&mut prefs.opacity, 0.2..=1.0).step_by(0.05).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sensitivity");
+            changed |= ui.add(egui::Slider::new(&mut prefs.gain, 0.7..=2.4).step_by(0.05)).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Pad size");
+            for (preset, label) in [(0u8, "Small"), (1, "Medium"), (2, "Large")] {
+                if ui.selectable_label(prefs.pad_preset == preset, label).clicked() {
+                    prefs.pad_preset = preset;
+                    changed = true;
+                }
             }
+        });
+        changed |= ui.checkbox(&mut prefs.magnifier, "Cursor magnifier").changed();
+        ui.horizontal(|ui| {
+            ui.label("Magnifier delay");
+            changed |= ui.add(egui::Slider::new(&mut prefs.magnifier_delay, 0.25..=1.0).step_by(0.05).suffix(" s")).changed();
+        });
+        changed |= ui.checkbox(&mut prefs.haptics, "Haptics").changed();
+        changed |= ui.checkbox(&mut prefs.laptop, "Laptop mode").changed();
+        changed |= ui.checkbox(&mut prefs.profile_auto, "Macro profile follows sketch/model").changed();
+        ui.horizontal(|ui| {
+            ui.label("Macro board");
+            for (dock, label) in [(0u8, "Floating"), (1, "Left"), (2, "Right")] {
+                if ui.selectable_label(prefs.macro_dock == dock, label).clicked() {
+                    prefs.macro_dock = dock;
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            prefs.changed = true;
         }
     });
-    changed |= ui.checkbox(&mut prefs.magnifier, "Cursor magnifier").changed();
-    ui.horizontal(|ui| {
-        ui.label("Magnifier delay");
-        changed |= ui.add(egui::Slider::new(&mut prefs.magnifier_delay, 0.25..=1.0).step_by(0.05).suffix(" s")).changed();
-    });
-    changed |= ui.checkbox(&mut prefs.haptics, "Haptics").changed();
-    changed |= ui.checkbox(&mut prefs.laptop, "Laptop mode").changed();
-    changed |= ui.checkbox(&mut prefs.profile_auto, "Macro profile follows sketch/model").changed();
-    ui.horizontal(|ui| {
-        ui.label("Macro board");
-        for (dock, label) in [(0u8, "Floating"), (1, "Left"), (2, "Right")] {
-            if ui.selectable_label(prefs.macro_dock == dock, label).clicked() {
-                prefs.macro_dock = dock;
-                changed = true;
-            }
-        }
-    });
-    if changed {
-        prefs.changed = true;
+    if scroll {
+        ui.scroll_to_rect(egui::Rect::from_min_size(section.response.rect.min, egui::vec2(1.0, 1.0)), Some(egui::Align::Min));
     }
 }

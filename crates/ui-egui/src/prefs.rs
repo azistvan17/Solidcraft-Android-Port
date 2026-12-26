@@ -43,13 +43,13 @@ mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
 mod pen;
-pub mod touchpad;
 mod platform;
 mod privacy;
 mod security;
 mod sketch;
 mod theme_picker;
 mod tools;
+pub mod touchpad;
 
 use crate::SolveApp;
 use crate::prefs_window;
@@ -1965,6 +1965,9 @@ impl Prefs {
 pub struct PrefsWindow {
     navbar: navbar::State,
     navbar_scroll: bool,
+    /// The touchpad's settings button opened Preferences: scroll Pen & Touch
+    /// to its Touchpad section once it is drawn (Android fork, #17).
+    touchpad_scroll: bool,
     /// The window itself: open, the page shown (an index into [`PAGES`]), the search, and
     /// everything as it was when the dialog opened (or at the last Apply), for Cancel.
     pub shell: prefs_window::State<Snapshot>,
@@ -2134,6 +2137,14 @@ pub fn open_at(app: &mut SolveApp, page: usize) {
     }
     let pages = if app.mcp_server.is_some() { PAGE_MCP + 1 } else { PAGES.len() };
     app.prefs_window.shell.open_at(page, pages);
+}
+
+/// Preferences › Pen & Touch, scrolled to the Touchpad section, as the
+/// on-screen touchpad's settings button opens it (Android fork, #17).
+pub fn open_touchpad(app: &mut SolveApp) {
+    app.prefs_window.shell.clear_search();
+    open_at(app, PAGE_PEN);
+    app.prefs_window.touchpad_scroll = true;
 }
 
 /// Preferences › Layout with its Save as popover open, as the tile's click opens it.

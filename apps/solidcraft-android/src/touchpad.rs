@@ -38,8 +38,9 @@
 //!   overlap). Docked to a side it still slides up and down; dragging well inward
 //!   undocks it. Two macro profiles, model and sketch, switch automatically with
 //!   the app's mode on Auto (the grip names the active one);
-//! - the settings button on the pad's edge opens Preferences, where the touchpad
-//!   settings live (Pen & Touch: opacity 20-100%, sensitivity, pad size, magnifier,
+//! - the settings button on the pad's edge opens Preferences at Pen & Touch ›
+//!   Touchpad, scrolled to the section where the touchpad settings live
+//!   (opacity 20-100%, sensitivity, pad size, magnifier,
 //!   haptics, laptop, profile, macro dock) — no separate mod menu. Island colours
 //!   follow the UI theme, faded by the opacity setting;
 //! - while a pad finger is down, a magnifier bubble above the cursor shows the canvas
@@ -326,7 +327,8 @@ enum Role {
     MacroCmds,
     MacroFlip,
     MacroAttach,
-    /// The settings button on the pad's edge: opens Preferences (Ctrl+Comma).
+    /// The settings button on the pad's edge: opens Preferences at the
+    /// Touchpad section (the host drains `take_open_settings`).
     SettingsEdge,
     /// The command picker's close, its list (drag to scroll), and one row by
     /// index into the filtered entries.
@@ -479,6 +481,9 @@ pub struct Touchpad {
     commands: Vec<PickerCommand>,
     /// Commands a macro tap or the picker asked to run; the host drains these.
     run_queue: Vec<String>,
+    /// The settings edge button was tapped; the host opens Preferences at
+    /// Pen & Touch › Touchpad and drains this.
+    open_settings: bool,
     /// The cursor magnifier bubble while a pad finger is down; kept across restarts.
     magnifier_on: bool,
     /// The last screenshot the magnifier asked for, landed by its callback, and the
@@ -578,6 +583,7 @@ impl Default for Touchpad {
             picker: None,
             commands: Vec::new(),
             run_queue: Vec::new(),
+            open_settings: false,
             magnifier_on: true,
             shot: Arc::new(Mutex::new(None)),
             shot_texture: None,
@@ -885,8 +891,8 @@ impl Touchpad {
         Rect::from_min_size(egui::pos2((toggle.left() - 8.0 - w).max(screen.left() + EDGE), toggle.bottom() - CHIP.y), Vec2::new(w, CHIP.y))
     }
 
-    /// The settings button on the pad's right edge: opens Preferences, where the
-    /// touchpad's own settings live too. No separate mod menu.
+    /// The settings button on the pad's right edge: opens Preferences at the
+    /// Touchpad section. No separate mod menu.
     fn settings_edge_rect(&self, screen: Rect) -> Rect {
         let pad = self.pad(screen);
         Rect::from_center_size(egui::pos2(pad.right(), pad.center().y), Vec2::new(44.0, 64.0))
@@ -1226,6 +1232,12 @@ impl Touchpad {
     /// Commands macro taps and the picker asked to run, oldest first.
     pub fn take_commands(&mut self) -> Vec<String> {
         std::mem::take(&mut self.run_queue)
+    }
+
+    /// Whether the settings edge button asked for Preferences (at the
+    /// Touchpad section) since the host last asked.
+    pub fn take_open_settings(&mut self) -> bool {
+        std::mem::take(&mut self.open_settings)
     }
 
     // Preferences sync: the Pen & Touch page edits these through the host.
@@ -2015,12 +2027,9 @@ impl Touchpad {
                 }
             }
             Role::SettingsEdge if tap => {
-                // Preferences, where the touchpad settings live: Ctrl+Comma is
-                // the app's own shortcut for it.
-                let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-                for pressed in [true, false] {
-                    out.push(Event::Key { key: egui::Key::Comma, physical_key: None, pressed, repeat: false, modifiers: ctrl });
-                }
+                // Straight to the Touchpad section, not general Preferences:
+                // the host opens it (Ctrl+Comma would land on General).
+                self.open_settings = true;
                 self.haptics.push(Haptic::Tap);
             }
             Role::MacroGrip => {
@@ -2423,23 +2432,23 @@ impl Touchpad {
         // cursor was when it was asked for (80 points across, drawn at 160).
         let landed = self.shot.lock().ok().and_then(|mut slot| slot.take());
         if let Some(image) = landed {
-            let ppp = image.size[0] as f32 / screen.width().max(1.0);
+            let ppp = image.resolution()[0] as f32 / screen.width().max(1.0);
             let half = (40.0 * ppp).max(1.0);
             let centre = egui::pos2((self.shot_centre.x - screen.left()) * ppp, (self.shot_centre.y - screen.top()) * ppp);
-            let x0 = (centre.x - half).clamp(0.0, image.size[0] as f32) as usize;
-            let y0 = (centre.y - half).clamp(0.0, image.size[1] as f32) as usize;
-            let x1 = (centre.x + half).clamp(0.0, image.size[0] as f32) as usize;
-            let y1 = (centre.y + half).clamp(0.0, image.size[1] as f32) as usize;
+            let x0 = (centre.x - half).clamp(0.0, image.resolution()[0] as f32) as usize;
+            let y0 = (centre.y - half).clamp(0.0, image.resolution()[1] as f32) as usize;
+            let x1 = (centre.x + half).clamp(0.0, image.resolution()[0] as f32) as usize;
+            let y1 = (centre.y + half).clamp(0.0, image.resolution()[1] as f32) as usize;
             if x1 > x0 && y1 > y0 {
                 let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
                 for y in y0..y1 {
-                    let row = y * image.size[0];
-                    if let Some(slice) = image.pixels.get(row + x0..row + x1) {
+                    let row = y * image.resolution()[0];
+                    if let Some(slice) = image.pixels().get(row + x0..row + x1) {
                         pixels.extend_from_slice(slice);
                     }
                 }
                 if pixels.len() == (x1 - x0) * (y1 - y0) {
-                    let crop = egui::ColorImage { size: [x1 - x0, y1 - y0], source_size: Vec2::new((x1 - x0) as f32, (y1 - y0) as f32), pixels };
+                    let crop = egui::ColorImage::new([x1 - x0, y1 - y0], pixels);
                     match &mut self.shot_texture {
                         Some(texture) => texture.set(crop, egui::TextureOptions::LINEAR),
                         None => self.shot_texture = Some(ctx.load_texture("sc_touchpad_magnifier", crop, egui::TextureOptions::LINEAR)),
@@ -3360,8 +3369,9 @@ mod tests {
         assert!(restored.profile_auto && restored.magnifier_on);
     }
 
-    /// The settings button on the pad's edge opens Preferences (Ctrl+Comma);
-    /// the touchpad settings themselves live there and persist through the
+    /// The settings button on the pad's edge asks the host for Preferences
+    /// at the Touchpad section (no Ctrl+Comma, which lands on General); the
+    /// touchpad settings themselves live there and persist through the
     /// setters the Pen & Touch page drives.
     #[test]
     fn settings_edge_opens_preferences_and_settings_persist() {
@@ -3369,8 +3379,9 @@ mod tests {
         let edge = pad.settings_edge_rect(SCREEN).center();
         let mut events = vec![touch(1, TouchPhase::Start, edge), touch(1, TouchPhase::End, edge)];
         pad.process(&mut events, SCREEN, 1.0);
-        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-        assert_eq!(events, key(egui::Key::Comma, ctrl), "the edge button sends Ctrl+Comma");
+        assert!(events.is_empty(), "the edge button sends no key events: {events:?}");
+        assert!(pad.take_open_settings(), "the edge button asks for the Touchpad section");
+        assert!(!pad.take_open_settings(), "the request is drained once");
         pad.set_opacity(0.45);
         pad.set_gain(DEFAULT_GAIN + 0.1);
         pad.set_haptics_on(false);

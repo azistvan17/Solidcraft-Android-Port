@@ -904,6 +904,10 @@ pub(crate) struct Steps {
     /// leave the design as it is ([`batch_ahead`]).
     at: Vec<usize>,
     total: usize,
+    /// Each step's time (ms) as computed ahead, by its place in the batch (`None`: not computed
+    /// ahead), when a batch asked for `timings`: the run on the window thread then finds every
+    /// result computed, and its own clock would read nothing of the work.
+    pub(crate) ms: std::sync::Mutex<Vec<Option<f64>>>,
     /// The evaluation's progress inside the step it is on, and its Cancel: Stop stops it at its
     /// next feature rather than leaving it to compute unseen.
     pub(crate) progress: Arc<solidcraft_engine::doc::progress::Progress>,
@@ -929,7 +933,15 @@ impl Steps {
         } else {
             (commands.iter().map(|(c, _)| label_for(language, c)).collect(), (0..commands.len()).collect())
         };
-        Arc::new(Steps { now: AtomicUsize::new(0), before: AtomicUsize::new(0), labels, at, total, progress: Default::default() })
+        Arc::new(Steps {
+            now: AtomicUsize::new(0),
+            before: AtomicUsize::new(0),
+            labels,
+            at,
+            total,
+            ms: Default::default(),
+            progress: Default::default(),
+        })
     }
 
     /// What the chip says: the command running, and in a batch which step it is
@@ -1001,14 +1013,45 @@ fn evaluate_ahead_for(
         }
         (answers, copy, reads)
     });
+    let timed = request.get("timings").and_then(Value::as_bool) == Some(true);
     let evaluated = ComputedModel::default();
     let computed = evaluated.clone();
     let rx = spawn(scope, progress_of(ticket), move || {
+        // SolidCraft (Android port): a timed batch is timed here, step by step: the run on the
+        // window thread finds every result computed, and its own clock would read nothing of the
+        // work. The counters move on as each step starts, the readings and then the design
+        // changes; a watcher notes when, so each step's time is known (to about a millisecond)
+        // without the engine timing anything.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = timed.then(|| {
+            let (stop, steps) = (stop.clone(), counting.clone());
+            std::thread::spawn(move || {
+                let clock = std::time::Instant::now();
+                let mut starts: Vec<f64> = Vec::new();
+                loop {
+                    let done = stop.load(Ordering::Relaxed);
+                    let started = steps.before.load(Ordering::Relaxed) + steps.now.load(Ordering::Relaxed);
+                    let t = clock.elapsed().as_secs_f64() * 1e3;
+                    while starts.len() < started {
+                        starts.push(t);
+                    }
+                    if done {
+                        if let Ok(mut out) = steps.ms.lock() {
+                            *out = step_times(&starts, &steps.at, t);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            })
+        });
         let mut ok = true;
         if let Some((answers, mut copy, reads)) = reading {
             ok = answers.compute(&mut copy, &reads, &counting.now);
-            counting.before.store(reads.len(), Ordering::Relaxed);
+            // SolidCraft (Android port): `now` back to 0 before `before` moves on, so the two
+            // never count past the steps started.
             counting.now.store(0, Ordering::Relaxed);
+            counting.before.store(reads.len(), Ordering::Relaxed);
         }
         if ok && !commands.is_empty() {
             let result = ahead.evaluate_counting(&commands, &counting.now).ok();
@@ -1016,9 +1059,29 @@ fn evaluate_ahead_for(
                 *model = result;
             }
         }
+        stop.store(true, Ordering::Relaxed);
+        if let Some(w) = watcher {
+            let _ = w.join();
+        }
         None
     })?;
     Some((rx, kept, steps, answers, evaluated))
+}
+
+/// SolidCraft (Android port): each step's time (ms) from when the steps computed ahead started
+/// (`starts`, in order; the last ends at `end`), by the step's place in the batch (`at`).
+fn step_times(starts: &[f64], at: &[usize], end: f64) -> Vec<Option<f64>> {
+    let mut ms: Vec<Option<f64>> = Vec::new();
+    for (i, s) in starts.iter().enumerate() {
+        let step = at.get(i).copied().unwrap_or(i);
+        if ms.len() <= step {
+            ms.resize(step + 1, None);
+        }
+        if let Some(slot) = ms.get_mut(step) {
+            *slot = Some(starts.get(i + 1).copied().unwrap_or(end) - s);
+        }
+    }
+    ms
 }
 
 /// Start computing a design change ahead, for the design as it is now: on the window's own
@@ -1427,7 +1490,16 @@ fn ahead_commands(method: &str, p: &Value) -> Vec<(String, Value)> {
 
 /// Whether the design changes of a batch's or a script's steps are computed ahead.
 fn batch_computes_ahead(p: &Value) -> bool {
-    !batch_timed(p) && !batch_refused(p)
+    // SolidCraft (Android port): a batch with `timings` is computed ahead too, as Android closes a
+    // window that stops responding; its steps are timed there (`Steps::ms`) and replace the run's
+    // own. A profile splits out the kernel's share of the run here, so it must do the work.
+    !batch_profiled(p) && !batch_refused(p)
+}
+
+/// Whether a batch asks for a profile: its design changes are not computed ahead then, as the
+/// profile is of the window's run of them.
+fn batch_profiled(p: &Value) -> bool {
+    p.get("profile").and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether a batch asks for its steps' times (`timings`, `profile`): its design changes are not
@@ -2106,7 +2178,9 @@ impl SolveApp {
         if within_wait(self, &job.done).is_some() {
             // Computed within the wait: it runs now, as before, finding what was computed.
             let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
+            self.ahead_step_ms = job.steps.as_ref().and_then(|s| s.ms.lock().ok().map(|m| m.clone())).filter(|m| !m.is_empty());
             self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, job.req));
+            self.ahead_step_ms = None;
             return None;
         }
         job.req.ticket.computing(false);
@@ -2486,7 +2560,9 @@ impl SolveApp {
         let mut req = job.req;
         let (tap, tapped) = std::sync::mpsc::channel();
         let reply_to = std::mem::replace(&mut req.reply, tap);
+        self.ahead_step_ms = job.steps.as_ref().and_then(|s| s.ms.lock().ok().map(|m| m.clone())).filter(|m| !m.is_empty());
         self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, req));
+        self.ahead_step_ms = None;
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
     }
