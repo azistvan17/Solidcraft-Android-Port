@@ -226,6 +226,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.minimum_radius",
     // Every triangle of the shown bodies, projected.
     "inspect.silhouette",
+    // The exact section of every shown body, by default.
+    "inspect.section.measure",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -441,6 +443,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
             | "inspect.silhouette"
+            | "inspect.section.measure"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
@@ -647,6 +650,7 @@ enum Work {
         revision: u64,
         tries: u8,
         kept: Arc<KeptResults>,
+        evaluated: ComputedModel,
         answers: Option<Arc<ReadAnswers>>,
     },
     /// Run on a copy; the reply comes from there.
@@ -763,6 +767,7 @@ impl ControlJob {
                 revision: ahead.revision,
                 tries: ahead.tries,
                 kept: ahead.kept,
+                evaluated: ahead.evaluated,
                 answers: ahead.answers,
             },
             done: ahead.done,
@@ -899,10 +904,6 @@ pub(crate) struct Steps {
     /// leave the design as it is ([`batch_ahead`]).
     at: Vec<usize>,
     total: usize,
-    /// Each step's time (ms) as computed ahead, by its place in the batch (`None`: not computed
-    /// ahead), when a batch asked for `timings`: the run on the window thread then finds every
-    /// result computed, and its own clock would read nothing of the work.
-    pub(crate) ms: std::sync::Mutex<Vec<Option<f64>>>,
     /// The evaluation's progress inside the step it is on, and its Cancel: Stop stops it at its
     /// next feature rather than leaving it to compute unseen.
     pub(crate) progress: Arc<solidcraft_engine::doc::progress::Progress>,
@@ -928,15 +929,7 @@ impl Steps {
         } else {
             (commands.iter().map(|(c, _)| label_for(language, c)).collect(), (0..commands.len()).collect())
         };
-        Arc::new(Steps {
-            now: AtomicUsize::new(0),
-            before: AtomicUsize::new(0),
-            labels,
-            at,
-            total,
-            ms: Default::default(),
-            progress: Default::default(),
-        })
+        Arc::new(Steps { now: AtomicUsize::new(0), before: AtomicUsize::new(0), labels, at, total, progress: Default::default() })
     }
 
     /// What the chip says: the command running, and in a batch which step it is
@@ -971,7 +964,8 @@ impl Steps {
 
 /// An evaluation ahead: its worker's channel, what it keeps, how far it has got, and the answers
 /// of the readings it computed ([`reads_ahead`]).
-type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>);
+type ComputedModel = Arc<std::sync::Mutex<Option<solidcraft_engine::Evaluated>>>;
+type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>, ComputedModel);
 
 /// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
 /// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
@@ -1007,70 +1001,24 @@ fn evaluate_ahead_for(
         }
         (answers, copy, reads)
     });
-    let timed = request.get("timings").and_then(Value::as_bool) == Some(true);
+    let evaluated = ComputedModel::default();
+    let computed = evaluated.clone();
     let rx = spawn(scope, progress_of(ticket), move || {
-        // SolidCraft (Android port): a timed batch is timed here, step by step: the run on the
-        // window thread finds every result computed, and its own clock would read nothing of the
-        // work. The counters move on as each step starts, the readings and then the design
-        // changes; a watcher notes when, so each step's time is known (to about a millisecond)
-        // without the engine timing anything.
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watcher = timed.then(|| {
-            let (stop, steps) = (stop.clone(), counting.clone());
-            std::thread::spawn(move || {
-                let clock = std::time::Instant::now();
-                let mut starts: Vec<f64> = Vec::new();
-                loop {
-                    let done = stop.load(Ordering::Relaxed);
-                    let started = steps.before.load(Ordering::Relaxed) + steps.now.load(Ordering::Relaxed);
-                    let t = clock.elapsed().as_secs_f64() * 1e3;
-                    while starts.len() < started {
-                        starts.push(t);
-                    }
-                    if done {
-                        if let Ok(mut out) = steps.ms.lock() {
-                            *out = step_times(&starts, &steps.at, t);
-                        }
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            })
-        });
         let mut ok = true;
         if let Some((answers, mut copy, reads)) = reading {
             ok = answers.compute(&mut copy, &reads, &counting.now);
-            // SolidCraft (Android port): `now` back to 0 before `before` moves on, so the two
-            // never count past the steps started.
-            counting.now.store(0, Ordering::Relaxed);
             counting.before.store(reads.len(), Ordering::Relaxed);
+            counting.now.store(0, Ordering::Relaxed);
         }
         if ok && !commands.is_empty() {
-            let _ = ahead.evaluate_counting(&commands, &counting.now);
-        }
-        stop.store(true, Ordering::Relaxed);
-        if let Some(w) = watcher {
-            let _ = w.join();
+            let result = ahead.evaluate_counting(&commands, &counting.now).ok();
+            if let Ok(mut model) = computed.lock() {
+                *model = result;
+            }
         }
         None
     })?;
-    Some((rx, kept, steps, answers))
-}
-
-/// SolidCraft (Android port): each step's time (ms) from when the steps computed ahead started
-/// (`starts`, in order; the last ends at `end`), by the step's place in the batch (`at`).
-fn step_times(starts: &[f64], at: &[usize], end: f64) -> Vec<Option<f64>> {
-    let mut ms: Vec<Option<f64>> = Vec::new();
-    for (i, s) in starts.iter().enumerate() {
-        let step = at.get(i).copied().unwrap_or(i);
-        if ms.len() <= step {
-            ms.resize(step + 1, None);
-        }
-        if let Some(slot) = ms.get_mut(step) {
-            *slot = Some(starts.get(i + 1).copied().unwrap_or(end) - s);
-        }
-    }
-    ms
+    Some((rx, kept, steps, answers, evaluated))
 }
 
 /// Start computing a design change ahead, for the design as it is now: on the window's own
@@ -1093,9 +1041,9 @@ fn begin_ahead_for(
     reads: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps, answers) =
+    let (rx, kept, steps, answers, evaluated) =
         evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
-    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, answers }, rx, steps))
+    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, evaluated, answers }, rx, steps))
 }
 
 /// Start computing `component.break_link` whole on a worker thread, preserving `session.path` so
@@ -1363,9 +1311,23 @@ impl SolveApp {
 
     /// [`SolveApp::run_with_kept`], with the answers of the readings computed ahead at hand too
     /// ([`ReadAnswers`]).
-    pub(crate) fn run_with_ahead<R>(&mut self, kept: Arc<KeptResults>, answers: Option<Arc<ReadAnswers>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
+    pub(crate) fn run_with_ahead<R>(
+        &mut self,
+        kept: Arc<KeptResults>,
+        evaluated: ComputedModel,
+        answers: Option<Arc<ReadAnswers>>,
+        run: impl FnOnce(&mut SolveApp) -> R,
+    ) -> R {
+        // Offer every worker result even if the bounded cache has evicted it.
+        // Adoption visits the timeline but reuses its geometry instead of rebuilding it.
+        if let Ok(mut model) = evaluated.lock()
+            && let Some(model) = model.take()
+        {
+            self.session.prime(&model);
+        }
         let before = std::mem::replace(&mut self.read_answers, answers);
         let r = self.run_with_kept(Some(kept), run);
+        self.session.unprime();
         self.read_answers = before;
         r
     }
@@ -1382,6 +1344,7 @@ pub struct Ahead {
     done: Receiver<Option<Value>>,
     /// What it computes, for the run once the pointer is there.
     pub(crate) kept: Arc<KeptResults>,
+    pub(crate) evaluated: ComputedModel,
     /// When it started (ms).
     pub(crate) started: f64,
     /// The command, as the toolbar names it.
@@ -1423,10 +1386,10 @@ impl Ahead {
         tries: u8,
     ) -> Option<Ahead> {
         let label = label(app, &reads.first().or(commands.first())?.0);
-        let (done, kept, steps, answers) =
+        let (done, kept, steps, answers, evaluated) =
             evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
-        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers })
+        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers, evaluated })
     }
 
     /// A person's edit went first (as for [`Work::Ahead`]): this was computed for another design.
@@ -1464,16 +1427,7 @@ fn ahead_commands(method: &str, p: &Value) -> Vec<(String, Value)> {
 
 /// Whether the design changes of a batch's or a script's steps are computed ahead.
 fn batch_computes_ahead(p: &Value) -> bool {
-    // SolidCraft (Android port): a batch with `timings` is computed ahead too, as Android closes a
-    // window that stops responding; its steps are timed there (`Steps::ms`) and replace the run's
-    // own. A profile splits out the kernel's share of the run here, so it must do the work.
-    !batch_profiled(p) && !batch_refused(p)
-}
-
-/// Whether a batch asks for a profile: its design changes are not computed ahead then, as the
-/// profile is of the window's run of them.
-fn batch_profiled(p: &Value) -> bool {
-    p.get("profile").and_then(Value::as_bool) == Some(true)
+    !batch_timed(p) && !batch_refused(p)
 }
 
 /// Whether a batch asks for its steps' times (`timings`, `profile`): its design changes are not
@@ -2151,10 +2105,8 @@ impl SolveApp {
         let job = ControlJob { label: label(self, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
         if within_wait(self, &job.done).is_some() {
             // Computed within the wait: it runs now, as before, finding what was computed.
-            let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
-            self.ahead_step_ms = job.steps.as_ref().and_then(|s| s.ms.lock().ok().map(|m| m.clone())).filter(|m| !m.is_empty());
-            self.run_with_ahead(kept, answers, |app| app.run_control(ctx, job.req));
-            self.ahead_step_ms = None;
+            let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
+            self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, job.req));
             return None;
         }
         job.req.ticket.computing(false);
@@ -2421,11 +2373,13 @@ impl SolveApp {
                         let chat_turn = job.req.chat_turn.as_ref();
                         let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
-                        // Start page stays up. An edit that landed shows this design, as clicking
-                        // its tab does (`documents::switch`). The dialog only runs on the session
-                        // it was opened on, so the cover that closes is that design's.
+                        // Start page stays up. A dialog edit shows this design, as clicking
+                        // its tab does (`documents::switch`). A queued panel action preserves
+                        // the view chosen while it was waiting or computing.
                         if replies.is_ok() && !Arc::ptr_eq(&before, &self.session.doc) {
-                            self.home.open = false;
+                            if !crate::plugin_menu::is_panel_run(self, job.req.serial) {
+                                self.home.open = false;
+                            }
                         } else {
                             self.session.redo = redo;
                         }
@@ -2508,7 +2462,7 @@ impl SolveApp {
             let _ = job.req.reply.send(stopped_reply(&job.label, false));
             return;
         }
-        let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { return };
+        let Work::Ahead { commands, doc, revision, tries, kept, evaluated, answers } = job.work else { return };
         let s = &self.session;
         let same = Arc::ptr_eq(&s.doc, &doc);
         if !shows_design(s, &doc) {
@@ -2532,9 +2486,7 @@ impl SolveApp {
         let mut req = job.req;
         let (tap, tapped) = std::sync::mpsc::channel();
         let reply_to = std::mem::replace(&mut req.reply, tap);
-        self.ahead_step_ms = job.steps.as_ref().and_then(|s| s.ms.lock().ok().map(|m| m.clone())).filter(|m| !m.is_empty());
-        self.run_with_ahead(kept, answers, |app| app.run_control(ctx, req));
-        self.ahead_step_ms = None;
+        self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
     }
@@ -2906,7 +2858,7 @@ impl SolveApp {
                     let _ = job.req.reply.send(stopped_reply(&job.label, false));
                     continue;
                 }
-                let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { continue };
+                let Work::Ahead { commands, doc, revision, tries, kept, evaluated, answers } = job.work else { continue };
                 let same = Arc::ptr_eq(&slot.session.doc, &doc);
                 if !shows_design(&slot.session, &doc) {
                     let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2928,6 +2880,11 @@ impl SolveApp {
                 // The change computed beside the window is applied on it: a frame stuck in that
                 // names it (#29140), as `run_control` names the shown tab's.
                 let _named = crate::frame_watch::background_request(frame_watch, &job.req);
+                if let Ok(mut model) = evaluated.lock()
+                    && let Some(model) = model.take()
+                {
+                    slot.session.prime(&model);
+                }
                 slot.session.model.keep(Some(kept));
                 let reply = crate::control::handle_background_slot(
                     slot,
@@ -2936,6 +2893,7 @@ impl SolveApp {
                     &job.req,
                 );
                 slot.session.model.keep(None);
+                slot.session.unprime();
                 bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
@@ -3671,11 +3629,17 @@ fn offload_background_chat_control(
     let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
-        let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
+        let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
         bg.read_answers = answers;
+        if let Ok(mut model) = evaluated.lock()
+            && let Some(model) = model.take()
+        {
+            slot.session.prime(&model);
+        }
         slot.session.model.keep(Some(kept));
         let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
+        slot.session.unprime();
         bg.read_answers = None;
         let _ = job.req.reply.send(reply);
         return None;

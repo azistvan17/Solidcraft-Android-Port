@@ -655,31 +655,25 @@ pub fn read(s: &str) -> Result<Document> {
             None => DocError::Invalid("document too large".into()),
         });
     }
-    // SolidCraft Android port: the port's retired helical-thread changes are known, not newer; a
-    // design naming them is upgraded as a `Value` (`port_retired::take`).
-    let port_retired = header.applied.as_ref().is_some_and(|names| names.iter().any(|n| port_retired::RETIRED.contains(&n.as_str())));
-    let header_applied = port_retired::without_retired(header.applied.clone());
     let parsed_drawings = header.drawings.map(parse_raw_drawings);
     let raw_drawings = match &parsed_drawings {
         Some(RawDrawings::List(list)) => Some(list.as_slice()),
         _ => None,
     };
-    if let Some(newer) = DESIGN.newer(header.version, header_applied.as_deref()) {
+    if let Some(newer) = DESIGN.newer(header.version, header.applied.as_deref()) {
         let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
             .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
         let (version, applied) = DESIGN.take_version(&mut v)?;
-        let applied = port_retired::take(&mut v, applied);
         return crate::newer_file::read(v, version, applied, newer, raw_drawings);
     }
-    if !port_retired
-        && let Some(steps) = DESIGN.each_feature_steps(header.version, header_applied.as_deref())
+    if let Some(steps) = DESIGN.each_feature_steps(header.version, header.applied.as_deref())
         && header.version >= 10
         && !header.has_unit_word_params
     {
         let marked = |s: &str| [FACES_RENUMBERED, EDGES_KEPT].map(|mark| s.strip_prefix('{').is_some_and(|fields| fields.starts_with(mark)));
         // The file's own fields of these names, if it has them, say nothing.
         let own = marked(s);
-        let s = &*upgrade_features(s, &steps, header_applied.as_deref())?;
+        let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -697,7 +691,11 @@ pub fn read(s: &str) -> Result<Document> {
         };
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
-        d.pieces_named_before |= DESIGN.predates_change(header.version, header_applied.as_deref(), PIECES_NAMED);
+        mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
+            crate::old_cap_names::mark(&mut d);
+        }
         let [renumbered, kept] = marked(s);
         Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
@@ -708,9 +706,12 @@ pub fn read(s: &str) -> Result<Document> {
         return Err(DocError::Invalid("not a SolidCraft design".into()));
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
-    let applied = port_retired::take(&mut v, applied);
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
-    d.pieces_named_before |= DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
+    mark_piece_names(&mut d, version, applied.as_deref());
+    keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
+        crate::old_cap_names::mark(&mut d);
+    }
     Ok(d)
 }
 
@@ -836,7 +837,7 @@ pub fn says_newer(text: &str) -> bool {
     }
     serde_json::from_str::<Says>(text)
         .ok()
-        .and_then(|says| Some((DESIGN.version_of(&says.format?)?, port_retired::without_retired(says.format_pending))))
+        .and_then(|says| Some((DESIGN.version_of(&says.format?)?, says.format_pending)))
         .is_some_and(|(version, applied)| DESIGN.newer(version, applied.as_deref()).is_some())
 }
 
@@ -1016,6 +1017,40 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
 /// The change since which every open settles which piece of a join keeps the body's name: see
 /// [`Document::pieces_named_before`].
 const PIECES_NAMED: &str = "join-piece-names-settled";
+/// The change since which a join made in a design stores which piece keeps the body's name.
+const PIECES_STORED: &str = "join-largest-piece-keeps-name";
+
+/// Say in `d`, read from a file of format `version`, what an older build may have left open about the
+/// names of the pieces its joins split bodies into.
+fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    let before = |change: &str| DESIGN.predates_change(version, applied, change);
+    if before(PIECES_NAMED) {
+        d.pieces_named_before = true;
+        d.pieces_never_asked = !before(PIECES_STORED);
+    }
+}
+
+/// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
+/// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
+/// this change was converted the old way.
+const MESH_PARTS_UNITED: &str = "joins-saved-as-one";
+
+/// Have each Convert Mesh of `d`, just read from a design from before parts were united, keep them
+/// apart: its later features name the body's faces by the facets they were (#40036).
+fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, MESH_PARTS_UNITED) {
+        return;
+    }
+    for f in &mut d.features {
+        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
+            *parts_apart = true;
+        }
+    }
+}
+
+/// The change since which a two-sided extrude's caps are named by the end they close: see
+/// [`crate::old_cap_names`].
+const CAPS_NAMED_BY_END: &str = "two-sided-cut-cap-names";
 
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
@@ -1572,9 +1607,6 @@ fn normalise(d: &mut Document, unit_words: &[String]) -> Result<()> {
     d.place_unplaced_components()?;
     d.rename_unit_word_params(unit_words)
 }
-
-#[path = "port_retired.rs"]
-mod port_retired;
 
 #[cfg(test)]
 mod tests {
@@ -4335,6 +4367,12 @@ mod tests {
         assert!(named_before("99\""), "0.70.0");
         let first = r#"100","format_pending":["join-largest-piece-keeps-name"]"#;
         assert!(named_before(first), "a build that stored the names but not at every open");
+        let never_asked = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().pieces_never_asked
+        };
+        assert!(never_asked(first) && never_asked("100\""), "0.71.0 and the builds before it");
+        assert!(!never_asked("99\""), "0.70.0 stored none");
         let d = Document::from_json(&Document::default().to_json()).unwrap();
         assert!(!d.pieces_named_before, "saved by this build");
         // Saved by this build while the open was still to settle them.
