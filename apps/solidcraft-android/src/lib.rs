@@ -32,9 +32,6 @@ mod names;
 mod pointers;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod startup;
-// The on-screen touchpad (fork feature, #17): plain event rewriting, tested on every system.
-#[cfg(any(target_os = "android", test))]
-mod touchpad;
 // Thread-local keys past Android's limit (build.rs wraps std's key calls into it).
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -81,10 +78,6 @@ mod android {
         keyboard: crate::keyboard::KeyboardGate,
         /// The window's pointer events with their source (a pen as a pen), for the next frame.
         pointers: crate::pointers::AndroidPointers,
-        /// The on-screen touchpad: islands over the model move a cursor (fork feature, #17).
-        touchpad: crate::touchpad::Touchpad,
-        /// When the shell started, the touchpad gestures' clock.
-        boot: std::time::Instant,
         /// The scale egui last drew at, for the pointer events between frames.
         pixels_per_point: f32,
         /// The app's folder, the graphics this launch started on, and whether that was a fallback:
@@ -179,7 +172,9 @@ mod android {
                 // Back: close what is open, as Escape (Messages last, as it has no Escape); with
                 // nothing open, leave as Home does.
                 if d.borrow_mut().take_back() {
-                    if escape_closes(&self.app, ctx) {
+                    if d.borrow_mut().back_closes() {
+                        ctx.request_repaint();
+                    } else if escape_closes(&self.app, ctx) {
                         self.escape = true;
                         ctx.request_repaint();
                     } else if self.app.messages.open {
@@ -191,13 +186,6 @@ mod android {
                 }
             }
             self.mcp.tick(&mut self.app);
-            // Keep frames coming while an island finger is held: the touchpad's long
-            // presses (JOBB's pie, a macro's cycle) are checked per frame, and a still
-            // finger produces no input events to wake one. Asked here, inside the pass,
-            // as well as in the raw-input hook, so the next frame is scheduled either way.
-            if self.touchpad.holding() {
-                ctx.request_repaint();
-            }
             self.app.logic(ctx);
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -228,44 +216,6 @@ mod android {
                 }
             }
             self.pixels_per_point = ctx.pixels_per_point();
-            // The touchpad first: its fingers come out of the frame and mouse events at its
-            // cursor go in, so nothing downstream (the multi-finger taps, the raw pointer
-            // stream, the app) ever sees the finger on the pad.
-            let now = self.boot.elapsed().as_secs_f64();
-            // The macro profile follows the app's mode while it is on Auto.
-            self.touchpad.set_profile(self.app.session.active_sketch.is_some());
-            // The canvas pie: a long press on the model opens it, pad on or off, so it
-            // needs the viewport's rect and the toolbar's bottom edge (the ribbon floats
-            // over the canvas top; its full labelled height is the safe edge). A page,
-            // dialog or menu over the model disables it — their long presses are theirs.
-            let covered = self.app.home.open
-                || self.app.dialog.is_some()
-                || self.app.prefs_window.shell.open
-                || self.app.viewport.context_menu.is_some()
-                || solidcraft_ui_egui::select_other::is_open(&self.app);
-            self.touchpad.set_canvas(
-                if covered { None } else { self.app.viewport.rect },
-                solidcraft_ui_egui::toolbar::APP_BAR_HEIGHT + solidcraft_ui_egui::toolbar::RIBBON_HEIGHT,
-                // Points per centimetre of glass: Android's scale factor is density/160
-                // (a point is 1/160 inch at zoom 1), and the interface zoom scales it,
-                // so the magnifier's 1 cm circle stays physical at 65%.
-                160.0 / 2.54 * ctx.zoom_factor(),
-            );
-            if self.touchpad.process(&mut raw.events, ctx.content_rect(), now) {
-                self.pointers.spoil_taps();
-                ctx.request_repaint();
-            }
-            // A finger held still for the pie or a macro cycle sends no input events, so
-            // wake a frame when the hold comes due even if nothing else repaints.
-            if let Some(delay) = self.touchpad.hold_repaint_delay(now) {
-                ctx.request_repaint_after_secs(delay);
-            }
-            // The touchpad's vibrations (tap, latch, dock, pie), played by the activity.
-            for haptic in self.touchpad.take_haptics() {
-                if let Some(d) = &self.documents {
-                    d.borrow().vibrate(haptic.millis());
-                }
-            }
             // The desktop's hook, not the web's: the web's takes a pen's touches out of egui's
             // input (a browser also sends the pen as a mouse), and here the touches are all egui
             // has of the pen; kept, a pen still turns the view as a finger does.
@@ -274,29 +224,7 @@ mod android {
                 ctx.request_repaint();
             }
             self.pointers.steady_hover(&mut raw.events);
-            let mut frame = self.pointers.take();
-            let pad_fingers = self.touchpad.batch_fingers();
-            if !pad_fingers.is_empty() {
-                // A canvas pie finger's press reached this stream before the pie claimed
-                // it: its lift becomes a cancel here, so the navigation contact closes
-                // instead of hanging. Island fingers never reached the stream at all.
-                let cancels = self.touchpad.batch_cancels();
-                for event in &mut frame.events {
-                    if event.source == solidcraft_ui_egui::input_sources::Source::Touch
-                        && cancels.contains(&(event.id as u64))
-                        && event.phase == solidcraft_ui_egui::input_sources::Phase::Up
-                    {
-                        event.phase = solidcraft_ui_egui::input_sources::Phase::Cancel;
-                    }
-                }
-                frame.events.retain(|e| {
-                    !(e.source == solidcraft_ui_egui::input_sources::Source::Touch
-                        && pad_fingers.contains(&(e.id as u64))
-                        && e.phase != solidcraft_ui_egui::input_sources::Phase::Cancel)
-                });
-                frame.touch_sources.retain(|(id, _)| !pad_fingers.contains(&id.0));
-            }
-            self.app.raw_input_hook_with_pointers(ctx, raw, frame);
+            self.app.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
         }
         /// Every pointer event goes to the raw input stream, with what Android said about its
         /// pointer (the patched winit, while it delivers the event); painting stays eframe's call.
@@ -314,40 +242,9 @@ mod android {
             } else {
                 self.app.ui(&mut ui.new_child(egui::UiBuilder::new().max_rect(content)));
             }
-            // Commands macro taps and the picker asked to run.
-            for id in self.touchpad.take_commands() {
-                self.app.start(&id);
+            if let Some(d) = &self.documents {
+                d.borrow_mut().show(&self.app, ui.ctx());
             }
-            // Touchpad settings live in Preferences (Pen & Touch): publish the
-            // current values, apply the page's edits when it marks them changed.
-            {
-                let cell = solidcraft_ui_egui::prefs::touchpad::shared(ui.ctx());
-                if let Ok(mut prefs) = cell.lock() {
-                    if prefs.changed {
-                        prefs.changed = false;
-                        self.touchpad.set_opacity(prefs.opacity);
-                        self.touchpad.set_gain(prefs.gain);
-                        self.touchpad.set_pad_preset(prefs.pad_preset);
-                        self.touchpad.set_magnifier_on(prefs.magnifier);
-                        self.touchpad.set_magnifier_delay(prefs.magnifier_delay);
-                        self.touchpad.set_haptics_on(prefs.haptics);
-                        self.touchpad.set_laptop(prefs.laptop);
-                        self.touchpad.set_profile_auto(prefs.profile_auto);
-                        self.touchpad.set_macro_dock_u8(prefs.macro_dock);
-                    } else {
-                        prefs.opacity = self.touchpad.opacity();
-                        prefs.gain = self.touchpad.gain();
-                        prefs.pad_preset = self.touchpad.pad_preset();
-                        prefs.magnifier = self.touchpad.magnifier_on();
-                        prefs.magnifier_delay = self.touchpad.magnifier_delay();
-                        prefs.haptics = self.touchpad.haptics_on();
-                        prefs.laptop = self.touchpad.laptop();
-                        prefs.profile_auto = self.touchpad.profile_auto();
-                        prefs.macro_dock = self.touchpad.macro_dock_u8();
-                    }
-                }
-            }
-            self.touchpad.draw(ui.ctx());
             self.keyboard.frame(ui.ctx());
             // egui's Copy has no clipboard on Android: hand what it copied to the system's.
             if let Some(d) = &self.documents {
@@ -367,7 +264,6 @@ mod android {
         }
         fn save(&mut self, storage: &mut dyn eframe::Storage) {
             storage.set_string(solidcraft_ui_egui::prefs::STORAGE_KEY, self.app.prefs());
-            storage.set_string(crate::touchpad::STORAGE_KEY, self.touchpad.settings());
             if let Some(mcp) = McpHost::stored(&self.app) {
                 storage.set_string(crate::mcp_host::STORAGE_KEY, mcp);
             }
@@ -497,6 +393,7 @@ mod android {
                     // the desktop and web apps share (GLES draws 1x).
                     let depth = eframe::egui_wgpu::depth_format_from_bits(DEPTH_BITS, STENCIL_BITS);
                     let supported = solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth);
+                    solidcraft_ui_egui::gpu::expect_look(&app.preferences);
                     let samples = solidcraft_ui_egui::gpu::scene_samples(info.backend, u32::from(MSAA), &supported);
                     app.msaa_supported = supported;
                     log::info!("graphics: {:?} {} ({}), MSAA {samples}x", info.backend, info.name, info.driver);
@@ -522,25 +419,6 @@ mod android {
                     app.set_status("The last launch could not start its graphics, so this one uses OpenGL ES.", false);
                 }
                 let pixels_per_point = cc.egui_ctx.pixels_per_point();
-                // The touchpad's settings (pad size, gain, the islands' places, macro slots,
-                // dismissed hint, laptop layout) from the last run, restored before the first
-                // frame; a missing or unreadable string leaves the defaults.
-                let mut touchpad = crate::touchpad::Touchpad::default();
-                if let Some(stored) = cc.storage.and_then(|s| s.get_string(crate::touchpad::STORAGE_KEY)) {
-                    touchpad.restore_settings(&stored);
-                }
-                // Every app command for the macro picker: assignable to a slot,
-                // or run outright from the Commands footer.
-                touchpad.set_commands(
-                    solidcraft_engine_app::command_specs()
-                        .into_iter()
-                        .map(|spec| crate::touchpad::PickerCommand {
-                            id: spec.id.to_string(),
-                            label: spec.label.to_string(),
-                            group: if spec.tab.is_empty() { spec.panel.to_string() } else { spec.tab.to_string() },
-                        })
-                        .collect(),
-                );
                 Ok(Box::new(Shell {
                     app,
                     frames: 0,
@@ -550,8 +428,6 @@ mod android {
                     mcp,
                     keyboard: Default::default(),
                     pointers: Default::default(),
-                    touchpad,
-                    boot: std::time::Instant::now(),
                     pixels_per_point,
                     started,
                     gpu,
