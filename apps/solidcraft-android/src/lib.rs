@@ -83,6 +83,9 @@ mod android {
         pointers: crate::pointers::AndroidPointers,
         /// The on-screen touchpad: islands over the model move a cursor (fork feature, #17).
         touchpad: crate::touchpad::Touchpad,
+        /// The last app command already noted into the macro board's recent
+        /// row, so each started command is noted once.
+        last_noted_command: Option<String>,
         /// When the shell started, the touchpad gestures' clock.
         boot: std::time::Instant,
         /// The scale egui last drew at, for the pointer events between frames.
@@ -323,6 +326,14 @@ mod android {
             for id in self.touchpad.take_commands() {
                 self.app.start(&id);
             }
+            // A command started anywhere (toolbar, search box, a macro key)
+            // joins the active profile's recent row on the macro board.
+            if let Some((id, _)) = self.app.last_command.clone()
+                && self.last_noted_command.as_deref() != Some(id.as_str())
+            {
+                self.last_noted_command = Some(id.clone());
+                self.touchpad.note_recent_command(&id);
+            }
             // The pad-edge settings button: Preferences at Pen & Touch ›
             // Touchpad, scrolled to the section, not the General page.
             if self.touchpad.take_open_settings() {
@@ -333,6 +344,16 @@ mod android {
             {
                 let cell = solidcraft_ui_egui::prefs::touchpad::shared(ui.ctx());
                 if let Ok(mut prefs) = cell.lock() {
+                    // Macro toolbar edits from Preferences, applied at once.
+                    if let Some((profile, slot, encoded)) = prefs.macro_edit.take() {
+                        self.touchpad.set_macro_slot(profile, slot, &encoded);
+                    }
+                    if let Some(profile) = prefs.macro_reset.take() {
+                        self.touchpad.reset_macros(profile);
+                    }
+                    if prefs.macro_catalogue.is_empty() {
+                        prefs.macro_catalogue = self.touchpad.macro_catalogue();
+                    }
                     if prefs.changed {
                         prefs.changed = false;
                         self.touchpad.set_opacity(prefs.opacity);
@@ -355,6 +376,10 @@ mod android {
                         prefs.profile_auto = self.touchpad.profile_auto();
                         prefs.macro_dock = self.touchpad.macro_dock_u8();
                     }
+                    // The Macro toolbar section's board, model first.
+                    let labels = self.touchpad.macro_labels();
+                    prefs.macro_recent = [labels[0].0.clone(), labels[1].0.clone()];
+                    prefs.macro_slots = [labels[0].1.clone(), labels[1].1.clone()];
                 }
             }
             self.touchpad.draw(ui.ctx());
@@ -493,6 +518,11 @@ mod android {
                 app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
                 if let Some(p) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(k))) {
                     app.load_prefs(&p);
+                } else {
+                    // A fresh Android install starts at 65% interface scale
+                    // (the tester's foldable default); a stored choice, once
+                    // made in Appearance, is never overridden.
+                    app.preferences.ui_scale = 0.65;
                 }
                 // An agent's commands (the MCP server) compute off the window thread, always:
                 // Android closes an app whose window thread answers no input for 10 seconds, and a
@@ -562,6 +592,7 @@ mod android {
                     keyboard: Default::default(),
                     pointers: Default::default(),
                     touchpad,
+                    last_noted_command: None,
                     boot: std::time::Instant::now(),
                     pixels_per_point,
                     started,

@@ -29,15 +29,21 @@
 //!   at the cursor, so the view zooms;
 //! - the pad island resizes by its top and left handles; the button island moves by its BUTTONS
 //!   grip and docks to the screen edges (double-tap the grip to put it back beside the pad);
-//! - a third island, MACRO, compact (176 wide, three-column grid, twelve slots,
-//!   three rows showing and expandable to four): a tap fires the slot (a chord, or
-//!   an app command), a long press opens the command picker for that slot — every
-//!   chord and every app command, searchable — the footer's Commands runs one
-//!   outright, Flip swaps the macro and button islands' sides and Attach locks
-//!   them together (only explicitly; proximity never attaches, and islands never
-//!   overlap). Docked to a side it still slides up and down; dragging well inward
-//!   undocks it. Two macro profiles, model and sketch, switch automatically with
-//!   the app's mode on Auto (the grip names the active one);
+//! - a third island, MACRO, compact (176 wide, three-column grid, twelve cells,
+//!   three rows showing and expandable to four): the top row is fixed to the
+//!   profile's three most recent commands (a tap runs one and brings it to the
+//!   front; a long press does nothing there), the nine below are customizable —
+//!   a tap fires the slot (a chord, or an app command), a long press opens the
+//!   command picker for that slot, every chord and every app command,
+//!   searchable. Preferences › Pen & Touch › Touchpad › Macro toolbar edits
+//!   the same nine per profile (Change / Clear / Reset, the recent row shown
+//!   locked). The footer's Commands runs one outright, Flip swaps the macro and
+//!   button islands' sides and Attach locks them together (only explicitly;
+//!   proximity never attaches, and islands never overlap). Docked to a side it
+//!   still slides up and down; dragging well inward undocks it. Two macro
+//!   profiles, model and sketch, switch automatically with the app's mode on
+//!   Auto (the grip names the active one), and each keeps its own recent row,
+//!   like the whole board;
 //! - the settings button on the pad's edge opens Preferences at Pen & Touch ›
 //!   Touchpad, scrolled to the section where the touchpad settings live
 //!   (opacity 20-100%, sensitivity, pad size, magnifier,
@@ -127,6 +133,10 @@ const MAC_HEADER: f32 = 36.0;
 const MAC_FOOTER: f32 = 36.0;
 const MAC_COLS: usize = 3;
 const MAC_SLOTS: usize = 12;
+/// The board's top row: the profile's most recent commands, fixed. Below it,
+/// the customizable slots.
+const MAC_RECENT: usize = 3;
+const MAC_CUSTOM: usize = MAC_SLOTS - MAC_RECENT;
 /// The islands' opacity range (Preferences slider, 20-100%).
 const OPACITY_RANGE: (f32, f32) = (0.2, 1.0);
 /// Holding RIGHT (or a finger on the model) still this long, in seconds, opens the
@@ -225,6 +235,9 @@ const MACRO_COUNT: u8 = 13;
 enum MacroSlot {
     Chord(u8),
     Command(String),
+    /// A cleared customizable slot: a tap does nothing, a long press (or
+    /// Preferences) assigns it again.
+    Empty,
 }
 
 impl MacroSlot {
@@ -232,10 +245,14 @@ impl MacroSlot {
         match self {
             MacroSlot::Chord(index) => format!("c{}", index % MACRO_COUNT),
             MacroSlot::Command(id) => format!("cmd:{id}"),
+            MacroSlot::Empty => "empty".to_string(),
         }
     }
     fn decode(text: &str) -> Option<MacroSlot> {
         let text = text.trim();
+        if text == "empty" {
+            return Some(MacroSlot::Empty);
+        }
         if let Some(id) = text.strip_prefix("cmd:") {
             let id = id.trim();
             // Command ids are dotted words; anything else is not one.
@@ -368,10 +385,22 @@ struct Finger {
     cycled: bool,
 }
 
-/// A profile's twelve starting slots: model first, sketch second.
+/// A profile's starting board, model first, sketch second: the old twelve
+/// slots, whose top row seeds the recent row and whose lower nine are the
+/// customizable slots, so an upgrade loses nothing the board showed.
+fn default_board(profile: usize) -> [u8; MAC_SLOTS] {
+    if profile == 1 { [9, 10, 11, 5, 6, 2, 0, 1, 7, 8, 3, 12] } else { [0, 1, 2, 3, 5, 6, 7, 8, 12, 4, 9, 10] }
+}
+
+/// A profile's nine starting customizable slots (the board below the recent row).
 fn default_slots(profile: usize) -> Vec<MacroSlot> {
-    let indices: [u8; MAC_SLOTS] = if profile == 1 { [9, 10, 11, 5, 6, 2, 0, 1, 7, 8, 3, 12] } else { [0, 1, 2, 3, 5, 6, 7, 8, 12, 4, 9, 10] };
-    indices.into_iter().map(MacroSlot::Chord).collect()
+    default_board(profile)[MAC_RECENT..].iter().map(|index| MacroSlot::Chord(*index)).collect()
+}
+
+/// A profile's starting recent row: the old board's top row, until commands
+/// the user runs replace it one by one.
+fn default_recent(profile: usize) -> Vec<MacroSlot> {
+    default_board(profile)[..MAC_RECENT].iter().map(|index| MacroSlot::Chord(*index)).collect()
 }
 
 /// The touchpad's state between frames.
@@ -451,9 +480,13 @@ pub struct Touchpad {
     /// indices. All kept across toggles and restarts.
     macro_shown: bool,
     macro_frac: Option<Vec2>,
-    /// The macro slots per profile: model first, sketch second. The active profile
-    /// follows the app's mode (a sketch being edited or not) while `profile_auto` is on.
+    /// The nine customizable macro slots per profile: model first, sketch
+    /// second. The active profile follows the app's mode (a sketch being
+    /// edited or not) while `profile_auto` is on.
     macros: [Vec<MacroSlot>; 2],
+    /// Each profile's recent row, most recent first, at most [`MAC_RECENT`]:
+    /// separate per profile, like the whole board. Kept across restarts.
+    recents: [Vec<MacroSlot>; 2],
     profile: usize,
     profile_auto: bool,
     /// The macro board's dock: floating, or fixed to a side, opened by the MACRO chip. Kept
@@ -570,6 +603,7 @@ impl Default for Touchpad {
             macro_shown: true,
             macro_frac: None,
             macros: [default_slots(0), default_slots(1)],
+            recents: [default_recent(0), default_recent(1)],
             profile: 0,
             profile_auto: true,
             macro_dock: Dock::Floating,
@@ -612,19 +646,22 @@ impl Default for Touchpad {
 }
 
 impl Touchpad {
-    /// The settings as one short string for eframe storage, versioned: v3 adds the
-    /// twelve macro slots per profile (`c<index>` chords or `cmd:<id>` commands,
-    /// `+`-joined), opacity, attach state, the docked board's height share and the
-    /// expanded grid. v1/v2 strings still read: their four bare slot indices land in
-    /// the first four slots. Fields an older build never wrote keep their defaults.
+    /// The settings as one short string for eframe storage, versioned: v4 splits
+    /// each profile's board into its nine customizable slots (`macros`/`macrosk`)
+    /// and its recent row (`recent`/`recentk`), `c<index>` chords, `cmd:<id>`
+    /// commands or `empty`, `+`-joined. v3 and older still read: their twelve
+    /// slots split the same way, the top row seeding the recent row, so nothing
+    /// the old board showed is lost. Fields an older build never wrote keep
+    /// their defaults.
     pub fn settings(&self) -> String {
         let share = |frac: Option<Vec2>| match frac {
             Some(frac) => format!("{:.6},{:.6}", clamped_or(frac.x, (0.0, 1.0), 0.0), clamped_or(frac.y, (0.0, 1.0), 0.0)),
             None => "-".to_string(),
         };
         let slots = |profile: usize| self.macros[profile].iter().map(MacroSlot::encode).collect::<Vec<_>>().join("+");
+        let recent = |profile: usize| self.recents[profile].iter().map(MacroSlot::encode).collect::<Vec<_>>().join("+");
         format!(
-            "v3;ph={:.6};pw={:.6};gain={:.6};sens={};hint={};btn={};mac={};macfrac={};macros={};lap={};split={:.6};dock={};hap={};macrosk={};prof={};profauto={};mag={};magdelay={:.6};opacity={:.6};attach={};attachr={};docky={:.6};macexp={}",
+            "v4;ph={:.6};pw={:.6};gain={:.6};sens={};hint={};btn={};mac={};macfrac={};macros={};lap={};split={:.6};dock={};hap={};macrosk={};prof={};profauto={};mag={};magdelay={:.6};opacity={:.6};attach={};attachr={};docky={:.6};macexp={};recent={};recentk={}",
             clamped_or(self.pad_height, PAD_HEIGHT_RANGE, PAD_HEIGHT),
             clamped_or(self.pad_width, PAD_WIDTH_RANGE, PAD_WIDTH),
             clamped_or(self.gain, GAIN_RANGE, DEFAULT_GAIN),
@@ -652,6 +689,8 @@ impl Touchpad {
             u8::from(self.attach_right),
             clamped_or(self.macro_dock_y, (0.0, 1.0), 1.0),
             u8::from(self.macro_expanded),
+            recent(0),
+            recent(1),
         )
     }
 
@@ -663,6 +702,7 @@ impl Touchpad {
         let (mut sens_open, mut hint_dismissed, mut btn_frac) = (false, false, None);
         let (mut macro_shown, mut macro_frac) = (true, None);
         let mut macros = [default_slots(0), default_slots(1)];
+        let mut recents = [default_recent(0), default_recent(1)];
         let (mut profile, mut profile_auto) = (0usize, true);
         let mut magnifier_on = true;
         let (mut laptop, mut split) = (false, SPLIT);
@@ -672,7 +712,9 @@ impl Touchpad {
         let (mut macro_dock_y, mut macro_expanded) = (1.0f32, false);
         if stored.len() <= 2048 {
             let mut fields = stored.split(';');
-            if fields.next().is_some_and(|version| matches!(version.trim(), "v1" | "v2" | "v3")) {
+            let version = fields.next().map(|version| version.trim().to_string());
+            if version.as_deref().is_some_and(|version| matches!(version, "v1" | "v2" | "v3" | "v4")) {
+                let legacy_board = version.as_deref() != Some("v4");
                 for field in fields {
                     let Some((key, value)) = field.split_once('=') else { continue };
                     match key.trim() {
@@ -684,8 +726,22 @@ impl Touchpad {
                         "btn" => btn_frac = parsed_btn(value).unwrap_or(btn_frac),
                         "mac" => macro_shown = parsed_flag(value).unwrap_or(macro_shown),
                         "macfrac" => macro_frac = parsed_btn(value).unwrap_or(macro_frac),
-                        "macros" => macros[0] = parsed_slots(value, 0),
-                        "macrosk" => macros[1] = parsed_slots(value, 1),
+                        "macros" => {
+                            if legacy_board {
+                                (recents[0], macros[0]) = split_board(value, 0);
+                            } else {
+                                macros[0] = parsed_slots(value, default_slots(0));
+                            }
+                        }
+                        "recent" => recents[0] = parsed_recent(value, 0),
+                        "recentk" => recents[1] = parsed_recent(value, 1),
+                        "macrosk" => {
+                            if legacy_board {
+                                (recents[1], macros[1]) = split_board(value, 1);
+                            } else {
+                                macros[1] = parsed_slots(value, default_slots(1));
+                            }
+                        }
                         "prof" => profile = if value.trim() == "1" { 1 } else { 0 },
                         "profauto" => profile_auto = parsed_flag(value).unwrap_or(profile_auto),
                         "mag" => magnifier_on = parsed_flag(value).unwrap_or(magnifier_on),
@@ -720,6 +776,7 @@ impl Touchpad {
         self.macro_shown = macro_shown;
         self.macro_frac = macro_frac;
         self.macros = macros;
+        self.recents = recents;
         self.profile = profile;
         self.profile_auto = profile_auto;
         self.magnifier_on = magnifier_on;
@@ -837,6 +894,7 @@ impl Touchpad {
     /// when the host has not supplied the catalogue).
     fn slot_label(&self, slot: &MacroSlot) -> String {
         match slot {
+            MacroSlot::Empty => "\u{2014}".to_string(),
             MacroSlot::Chord(index) => macro_def(*index).0.to_string(),
             MacroSlot::Command(id) => self
                 .commands
@@ -844,6 +902,74 @@ impl Touchpad {
                 .find(|command| &command.id == id)
                 .map(|command| command.label.clone())
                 .unwrap_or_else(|| id.rsplit('.').next().unwrap_or(id).replace('_', " ")),
+        }
+    }
+
+    /// What board cell `index` (0..12, row by row) holds in the active
+    /// profile: the top row is the recent row, the nine below customizable.
+    fn board_slot(&self, index: usize) -> Option<MacroSlot> {
+        if index < MAC_RECENT { self.recents[self.profile].get(index).cloned() } else { self.macros[self.profile].get(index - MAC_RECENT).cloned() }
+    }
+
+    /// A command ran in the active profile: it goes to the front of that
+    /// profile's recent row (no duplicates, at most three). The other
+    /// profile's row is untouched — separate, like the whole board.
+    fn note_recent(&mut self, slot: MacroSlot) {
+        if slot == MacroSlot::Empty {
+            return;
+        }
+        let recent = &mut self.recents[self.profile];
+        recent.retain(|entry| entry != &slot);
+        recent.insert(0, slot);
+        recent.truncate(MAC_RECENT);
+    }
+
+    /// The host saw an app command start outside the board (the toolbar, the
+    /// search box): it joins the active profile's recent row.
+    pub fn note_recent_command(&mut self, id: &str) {
+        if !id.is_empty() && id.len() <= 80 {
+            self.note_recent(MacroSlot::Command(id.to_string()));
+        }
+    }
+
+    /// The Macro toolbar section of Preferences: each profile's recent row
+    /// (locked) and nine customizable slots, as labels, model first.
+    pub fn macro_labels(&self) -> [(Vec<String>, Vec<String>); 2] {
+        [0, 1].map(|profile| {
+            (
+                self.recents[profile].iter().map(|slot| self.slot_label(slot)).collect(),
+                self.macros[profile].iter().map(|slot| self.slot_label(slot)).collect(),
+            )
+        })
+    }
+
+    /// Every assignable entry for Preferences' picker: the chord catalogue,
+    /// then every host command, as (encoded slot, label, group).
+    pub fn macro_catalogue(&self) -> Vec<(String, String, String)> {
+        let mut entries: Vec<(String, String, String)> =
+            (0..MACRO_COUNT).map(|index| (MacroSlot::Chord(index).encode(), macro_def(index).0.to_string(), "Keys".to_string())).collect();
+        entries.extend(
+            self.commands.iter().map(|command| (MacroSlot::Command(command.id.clone()).encode(), command.label.clone(), command.group.clone())),
+        );
+        entries
+    }
+
+    /// Preferences assigned (or cleared, with `empty`) one customizable slot.
+    /// Out-of-range or unreadable values change nothing.
+    pub fn set_macro_slot(&mut self, profile: usize, slot: usize, encoded: &str) {
+        if slot < MAC_CUSTOM
+            && let Some(parsed) = MacroSlot::decode(encoded)
+            && let Some(target) = self.macros.get_mut(profile).and_then(|slots| slots.get_mut(slot))
+        {
+            *target = parsed;
+        }
+    }
+
+    /// Preferences reset one profile's nine customizable slots to their
+    /// defaults; its recent row is the user's history and stays.
+    pub fn reset_macros(&mut self, profile: usize) {
+        if profile < 2 {
+            self.macros[profile] = default_slots(profile);
         }
     }
 
@@ -1339,6 +1465,7 @@ impl Touchpad {
     /// Fire a macro slot: a chord goes out as keys, a command queues for the host.
     fn send_slot(&mut self, slot: &MacroSlot, out: &mut Vec<Event>) {
         match slot {
+            MacroSlot::Empty => {}
             MacroSlot::Chord(index) => self.send_macro(*index, out),
             MacroSlot::Command(id) => {
                 self.run_queue.push(id.clone());
@@ -1542,13 +1669,18 @@ impl Touchpad {
         }
         let mut assign = None;
         for finger in &mut self.fingers {
+            // Only the nine customizable slots take a long press; the recent
+            // row is fixed, so holding it does nothing (and its lift is not a
+            // tap either: `cycled` eats it).
             if let Role::Macro(slot) = finger.role
                 && !finger.cycled
                 && now - finger.since >= MACRO_HOLD
                 && finger.strayed <= HOLD_SLOP
             {
                 finger.cycled = true;
-                assign = Some(slot);
+                if usize::from(slot) >= MAC_RECENT {
+                    assign = Some(slot - MAC_RECENT as u8);
+                }
             }
         }
         if let Some(slot) = assign {
@@ -1996,9 +2128,10 @@ impl Touchpad {
             Role::Macro(slot) => {
                 if tap_hold
                     && !finger.cycled
-                    && let Some(entry) = self.macros[self.profile].get(usize::from(slot)).cloned()
+                    && let Some(entry) = self.board_slot(usize::from(slot))
                 {
                     self.send_slot(&entry, out);
+                    self.note_recent(entry);
                 }
             }
             Role::MacroExpand if tap => {
@@ -2022,7 +2155,10 @@ impl Touchpad {
                             }
                             self.haptics.push(Haptic::Latch);
                         }
-                        None => self.send_slot(&entry, out),
+                        None => {
+                            self.send_slot(&entry, out);
+                            self.note_recent(entry);
+                        }
                     }
                 }
             }
@@ -2312,8 +2448,11 @@ impl Touchpad {
                         let held = self.fingers.iter().any(|f| f.role == role);
                         let bg = if held { palette.accent } else { palette.button };
                         painter.rect_filled(rect, 8.0, bg);
-                        painter.rect_stroke(rect, 8.0, edge, egui::StrokeKind::Inside);
-                        let label = self.macros[self.profile].get(usize::from(slot)).map_or_else(String::new, |entry| self.slot_label(entry));
+                        // The recent row (top) wears the accent edge: fixed,
+                        // not customizable; the nine below keep the plain edge.
+                        let cell_edge = if usize::from(slot) < MAC_RECENT { Stroke::new(1.5, palette.accent) } else { edge };
+                        painter.rect_stroke(rect, 8.0, cell_edge, egui::StrokeKind::Inside);
+                        let label = self.board_slot(usize::from(slot)).map_or_else(String::new, |entry| self.slot_label(&entry));
                         let label: String = label.chars().take(9).collect();
                         painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), palette.text);
                     }
@@ -2651,11 +2790,11 @@ fn parsed_btn(value: &str) -> Option<Option<Vec2>> {
     Some(Some(Vec2::new(parsed(x, (0.0, 1.0))?, parsed(y, (0.0, 1.0))?)))
 }
 
-/// The stored macro slots: `+`-joined (v3) or comma-joined bare indices (v2),
-/// laid over the profile's defaults so a short or partly unreadable list keeps
-/// the rest. Always exactly [`MAC_SLOTS`] long.
-fn parsed_slots(value: &str, profile: usize) -> Vec<MacroSlot> {
-    let mut slots = default_slots(profile);
+/// The stored macro slots: `+`-joined (v3/v4) or comma-joined bare indices
+/// (v2), laid over `defaults` so a short or partly unreadable list keeps the
+/// rest. Always exactly as long as `defaults`.
+fn parsed_slots(value: &str, defaults: Vec<MacroSlot>) -> Vec<MacroSlot> {
+    let mut slots = defaults;
     let parts: Vec<&str> = if value.contains('+') { value.split('+').collect() } else { value.split(',').collect() };
     for (slot, part) in slots.iter_mut().zip(parts) {
         if let Some(parsed) = MacroSlot::decode(part) {
@@ -2663,6 +2802,31 @@ fn parsed_slots(value: &str, profile: usize) -> Vec<MacroSlot> {
         }
     }
     slots
+}
+
+/// A legacy (v3 and older) twelve-slot board split into the recent row (its
+/// top row) and the nine customizable slots below it.
+fn split_board(value: &str, profile: usize) -> (Vec<MacroSlot>, Vec<MacroSlot>) {
+    let board = parsed_slots(value, default_board(profile).into_iter().map(MacroSlot::Chord).collect());
+    (board[..MAC_RECENT].to_vec(), board[MAC_RECENT..].to_vec())
+}
+
+/// A stored recent row: at most [`MAC_RECENT`] entries, no duplicates, no
+/// empties; an unreadable or empty list keeps the profile's seed row.
+fn parsed_recent(value: &str, profile: usize) -> Vec<MacroSlot> {
+    let mut recent: Vec<MacroSlot> = Vec::new();
+    for part in value.split('+') {
+        if let Some(slot) = MacroSlot::decode(part)
+            && slot != MacroSlot::Empty
+            && !recent.contains(&slot)
+        {
+            recent.push(slot);
+        }
+        if recent.len() == MAC_RECENT {
+            break;
+        }
+    }
+    if recent.is_empty() { default_recent(profile) } else { recent }
 }
 
 /// Where a travel share puts an island of `size`'s top-left on this screen.
@@ -3114,7 +3278,9 @@ mod tests {
         let mut restored = Touchpad::default();
         restored.restore_settings("v1;ph=0.5;pw=0.8;gain=2.0;sens=1;hint=1;btn=0.25,0.75");
         assert!(near(restored.pad_height, 0.5) && near(restored.gain, 2.0) && restored.hint_dismissed);
-        assert!(restored.macro_shown && !restored.laptop && &restored.macros[0][..4] == chords(&[0, 1, 2, 3]).as_slice());
+        assert!(restored.macro_shown && !restored.laptop);
+        assert_eq!(restored.recents[0], chords(&[0, 1, 2]), "the old top row seeds the recent row");
+        assert_eq!(&restored.macros[0][..4], chords(&[3, 5, 6, 7]).as_slice(), "the nine below are customizable");
     }
 
     /// Corrupt, empty, unknown-version and partial stored strings never panic: unreadable
@@ -3216,30 +3382,41 @@ mod tests {
         assert_eq!(pad.take_haptics(), [Haptic::Tap]);
         pad.shift = false;
         pad.process(&mut Vec::new(), SCREEN, 1.1);
-        // Long press opens the command picker for the slot and fires nothing.
+        // The top row is the fixed recent row: holding it opens nothing and
+        // its lift fires nothing.
         let mut events = vec![touch(2, TouchPhase::Start, slot0)];
         pad.process(&mut events, SCREEN, 2.0);
         let mut events = Vec::new();
         pad.process(&mut events, SCREEN, 2.0 + MACRO_HOLD + 0.05);
         assert!(events.is_empty(), "{events:?}");
-        assert!(pad.picker.is_some(), "the picker opens for the held slot");
+        assert!(pad.picker.is_none(), "the recent row is not customizable");
         let mut events = vec![touch(2, TouchPhase::End, slot0)];
         pad.process(&mut events, SCREEN, 2.7);
+        assert!(events.is_empty(), "the held lift fires nothing: {events:?}");
+        // Long press on a customizable slot (the row below) opens the picker.
+        let custom0 = macro_row(&pad, Role::Macro(3));
+        let mut events = vec![touch(6, TouchPhase::Start, custom0)];
+        pad.process(&mut events, SCREEN, 2.75);
+        let mut events = Vec::new();
+        pad.process(&mut events, SCREEN, 2.75 + MACRO_HOLD + 0.05);
+        assert!(pad.picker.is_some(), "the picker opens for the held slot");
+        let mut events = vec![touch(6, TouchPhase::End, custom0)];
+        pad.process(&mut events, SCREEN, 3.35);
         assert!(events.is_empty(), "the held lift fires nothing: {events:?}");
         // Pick REDO (the catalogue's second row) for the slot.
         let row = pad.picker_rows(SCREEN).into_iter().find(|(index, _)| *index == 1).map(|(_, rect)| rect.center()).unwrap_or_default();
         let mut events = vec![touch(5, TouchPhase::Start, row), touch(5, TouchPhase::End, row)];
-        pad.process(&mut events, SCREEN, 2.8);
+        pad.process(&mut events, SCREEN, 3.4);
         assert!(pad.picker.is_none());
         assert_eq!(pad.macros[0][0], MacroSlot::Chord(1), "REDO assigned from the picker");
         // The × hides, the chip brings it back.
         let close = macro_row(&pad, Role::MacroClose);
         let mut events = vec![touch(3, TouchPhase::Start, close), touch(3, TouchPhase::End, close)];
-        pad.process(&mut events, SCREEN, 3.0);
+        pad.process(&mut events, SCREEN, 3.6);
         assert!(!pad.macro_shown);
         let chip = pad.macro_chip_rect(SCREEN).center();
         let mut events = vec![touch(4, TouchPhase::Start, chip), touch(4, TouchPhase::End, chip)];
-        pad.process(&mut events, SCREEN, 3.2);
+        pad.process(&mut events, SCREEN, 3.8);
         assert!(pad.macro_shown);
     }
 
@@ -3311,8 +3488,9 @@ mod tests {
         pad.process(&mut events, SCREEN, 1.6);
         assert_eq!(events, key(egui::Key::S, Modifiers::NONE), "centre lift still runs SEARCH");
         pad.take_haptics();
-        // The same drift on a macro slot cycles it instead of firing or doing nothing.
-        let slot0 = macro_row(&pad, Role::Macro(0));
+        // The same drift on a customizable macro slot opens its picker
+        // instead of firing or doing nothing.
+        let slot0 = macro_row(&pad, Role::Macro(3));
         let mut events = vec![touch(2, TouchPhase::Start, slot0), touch(2, TouchPhase::Move, slot0 + drift)];
         pad.process(&mut events, SCREEN, 2.0);
         let delay = pad.hold_repaint_delay(2.0).expect("a wake is due for the cycle");
@@ -3357,11 +3535,13 @@ mod tests {
         assert_eq!(pad.profile, 0);
         pad.set_profile(true);
         assert_eq!(pad.profile, 1, "a sketch being edited selects the sketch profile");
-        assert_eq!(&pad.macros[1][..4], chords(&[9, 10, 11, 5]).as_slice(), "sketch defaults: LINE CIRCLE RECT DIM");
+        assert_eq!(pad.recents[1], chords(&[9, 10, 11]), "sketch recent seed: LINE CIRCLE RECT");
+        assert_eq!(&pad.macros[1][..4], chords(&[5, 6, 2, 0]).as_slice(), "sketch customizable defaults");
         pad.macros[1][0] = MacroSlot::Chord(7);
         pad.set_profile(false);
         assert_eq!(pad.profile, 0);
-        assert_eq!(&pad.macros[0][..4], chords(&[0, 1, 2, 3]).as_slice(), "model slots untouched");
+        assert_eq!(pad.recents[0], chords(&[0, 1, 2]), "model recent row untouched");
+        assert_eq!(&pad.macros[0][..4], chords(&[3, 5, 6, 7]).as_slice(), "model slots untouched");
         let mut restored = Touchpad::default();
         restored.restore_settings(&pad.settings());
         assert!(restored.macro_shown && restored.macro_dock == Dock::Right, "dock and open state persist");
@@ -3398,8 +3578,9 @@ mod tests {
         let mut legacy = Touchpad::default();
         legacy.restore_settings("v2;mag=1;hold=0.7;macros=4,5,6,12");
         assert!(near(legacy.magnifier_delay as f32, 0.7), "{}", legacy.magnifier_delay);
-        assert_eq!(&legacy.macros[0][..4], chords(&[4, 5, 6, 12]).as_slice(), "v2 slots land in the first four");
-        assert_eq!(legacy.macros[0].len(), MAC_SLOTS);
+        assert_eq!(legacy.recents[0], chords(&[4, 5, 6]), "the v2 board's top row seeds the recent row");
+        assert_eq!(legacy.macros[0][0], MacroSlot::Chord(12), "the fourth v2 slot is the first customizable one");
+        assert_eq!(legacy.macros[0].len(), MAC_CUSTOM);
     }
 
     /// Islands never overlap: dragging the button island into the macro board
@@ -3480,15 +3661,60 @@ mod tests {
         let mut events = vec![touch(1, TouchPhase::Start, row), touch(1, TouchPhase::End, row)];
         pad.process(&mut events, SCREEN, 1.0);
         assert_eq!(pad.macros[0][0], MacroSlot::Command("model.extrude".into()));
-        // Tapping the slot queues the command for the host.
-        let slot0 = macro_row(&pad, Role::Macro(0));
+        // Tapping the slot (first customizable cell, below the recent row)
+        // queues the command for the host and puts it in the recent row.
+        let slot0 = macro_row(&pad, Role::Macro(3));
         let mut events = vec![touch(2, TouchPhase::Start, slot0), touch(2, TouchPhase::End, slot0)];
         pad.process(&mut events, SCREEN, 2.0);
         assert_eq!(pad.take_commands(), ["model.extrude"]);
+        assert_eq!(pad.recents[0][0], MacroSlot::Command("model.extrude".into()), "fired commands lead the recent row");
         // The assignment persists.
         let mut restored = Touchpad::default();
         restored.restore_settings(&pad.settings());
         assert_eq!(restored.macros[0][0], MacroSlot::Command("model.extrude".into()));
+    }
+
+    /// The recent row is per profile: commands run in one profile never
+    /// touch the other's row, duplicates move to the front, and the row
+    /// holds three. A v3 board migrates with its top row as the seed.
+    #[test]
+    fn recent_rows_are_per_profile() {
+        let mut pad = on();
+        pad.note_recent_command("model.extrude");
+        pad.note_recent_command("model.fillet");
+        pad.note_recent_command("model.extrude");
+        assert_eq!(
+            pad.recents[0],
+            vec![MacroSlot::Command("model.extrude".into()), MacroSlot::Command("model.fillet".into()), MacroSlot::Chord(0)],
+            "front, no duplicate, three kept"
+        );
+        pad.set_profile(true);
+        assert_eq!(pad.recents[1], chords(&[9, 10, 11]), "sketch row untouched by model commands");
+        pad.note_recent_command("sketch.line");
+        assert_eq!(pad.recents[1][0], MacroSlot::Command("sketch.line".into()));
+        pad.set_profile(false);
+        assert_eq!(pad.recents[0][0], MacroSlot::Command("model.extrude".into()), "model row kept its own history");
+        // Both rows persist, separately.
+        let mut restored = Touchpad::default();
+        restored.restore_settings(&pad.settings());
+        assert_eq!(restored.recents, pad.recents);
+        assert!(pad.settings().starts_with("v4;"), "{}", pad.settings());
+        // A v3 twelve-slot board: top row seeds recent, nine below stay put.
+        let mut legacy = Touchpad::default();
+        legacy.restore_settings("v3;macros=c4+c5+c6+c7+c8+c9+c10+c11+c12+c0+c1+c2;macrosk=c9+c10+c11+c5+c6+c2+c0+c1+c7+c8+c3+c12");
+        assert_eq!(legacy.recents[0], chords(&[4, 5, 6]));
+        assert_eq!(&legacy.macros[0][..3], chords(&[7, 8, 9]).as_slice());
+        assert_eq!(legacy.recents[1], chords(&[9, 10, 11]));
+        // Preferences edits: assign, clear, reset — per profile.
+        pad.set_macro_slot(1, 0, "cmd:sketch.circle");
+        assert_eq!(pad.macros[1][0], MacroSlot::Command("sketch.circle".into()));
+        pad.set_macro_slot(1, 0, "empty");
+        assert_eq!(pad.macros[1][0], MacroSlot::Empty);
+        pad.set_macro_slot(1, 0, "nonsense!");
+        assert_eq!(pad.macros[1][0], MacroSlot::Empty, "unreadable edits change nothing");
+        pad.reset_macros(1);
+        assert_eq!(pad.macros[1], default_slots(1));
+        assert_eq!(pad.recents[1][0], MacroSlot::Command("sketch.line".into()), "reset keeps the recent row");
     }
 
     /// The acceleration curve: a creep moves the cursor less than the sensitivity setting, a
