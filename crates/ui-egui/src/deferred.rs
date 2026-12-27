@@ -650,11 +650,6 @@ impl SolveApp {
         self.finish_plane_change(serial, result);
     }
 
-    /// A file being read, picked or written, during which no command runs ([`Self::run`]).
-    fn file_operation_runs(&self) -> bool {
-        self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
-    }
-
     /// Run the command computing as the operation `serial` now, waiting for the rest of its
     /// evaluation: for what can't go on without it.
     pub(crate) fn finish_heavy(&mut self, serial: u64) {
