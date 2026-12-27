@@ -35,6 +35,8 @@ solidcraft-engine = { workspace = true }
 solidcraft-engine-app = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
+# The touchpad islands wear the app theme tokens (src/touchpad.rs palette).
+solidcraft-theme = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }

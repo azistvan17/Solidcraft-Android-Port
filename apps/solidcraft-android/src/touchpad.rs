@@ -2280,18 +2280,19 @@ impl Touchpad {
         self.gain = GAIN_RANGE.0 + share * (GAIN_RANGE.1 - GAIN_RANGE.0);
     }
 
-    /// The islands' colours, from the UI theme's own visuals, faded by the
-    /// opacity setting: the touchpad follows the theme, light or dark.
-    fn palette(&self, ctx: &egui::Context) -> Palette {
-        let visuals = &ctx.global_style().visuals;
+    /// The islands' colours, from the app theme's own tokens (custom theme
+    /// files included), faded by the opacity setting: the pad wears the
+    /// theme, light or dark, exactly as the panels around it do.
+    fn palette(&self, _ctx: &egui::Context) -> Palette {
+        let tokens = solidcraft_theme::Tokens::get();
         let fade = |color: Color32| fade(color, self.opacity);
         Palette {
-            fill: fade(visuals.panel_fill),
-            button: fade(visuals.widgets.inactive.bg_fill),
-            edge: fade(visuals.widgets.noninteractive.bg_stroke.color),
-            text: fade(visuals.text_color()),
-            muted: fade(visuals.weak_text_color()),
-            accent: fade(visuals.selection.stroke.color),
+            fill: fade(tokens.panel),
+            button: fade(tokens.panel_header),
+            edge: fade(tokens.border),
+            text: fade(tokens.text),
+            muted: fade(tokens.text_dim),
+            accent: fade(tokens.accent),
         }
     }
 
@@ -2309,10 +2310,11 @@ impl Touchpad {
         // The pie and the MULTI chip show pad on or off: they replace the buttons.
         self.draw_pie(&painter, ctx);
         if self.multi {
+            let palette = self.palette(ctx);
             let chip = Rect::from_min_size(egui::pos2(screen.left() + EDGE, self.toolbar_bottom.max(screen.top()) + 8.0), Vec2::new(76.0, 30.0));
-            painter.rect_filled(chip, 10.0, Color32::from_rgb(124, 92, 246));
-            painter.rect_stroke(chip, 10.0, Stroke::new(1.0, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
-            painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MULTI", egui::FontId::proportional(13.0), Color32::WHITE);
+            painter.rect_filled(chip, 10.0, palette.accent);
+            painter.rect_stroke(chip, 10.0, Stroke::new(1.0, palette.edge), egui::StrokeKind::Inside);
+            painter.text(chip.center(), egui::Align2::CENTER_CENTER, "MULTI", egui::FontId::proportional(13.0), palette.text);
         }
         self.draw_toggle(&painter, ctx, screen);
     }
@@ -2327,24 +2329,14 @@ impl Touchpad {
         if self.fingers.iter().any(|f| f.role == Role::Grip && f.strayed > TAP_SLOP) && self.btn_frac.is_some() {
             let target = docked(island.min, screen, Self::btn_size());
             if target != island.min {
-                painter.rect_stroke(
-                    Rect::from_min_size(target, Self::btn_size()),
-                    14.0,
-                    Stroke::new(2.0, Color32::from_rgb(80, 220, 120)),
-                    egui::StrokeKind::Inside,
-                );
+                painter.rect_stroke(Rect::from_min_size(target, Self::btn_size()), 14.0, Stroke::new(2.0, palette.accent), egui::StrokeKind::Inside);
             }
         }
         if self.macro_shown && self.fingers.iter().any(|f| f.role == Role::MacroGrip && f.strayed > TAP_SLOP) && self.macro_frac.is_some() {
             let island = self.macro_island(screen);
             let target = docked(island.min, screen, self.macro_size());
             if target != island.min {
-                painter.rect_stroke(
-                    Rect::from_min_size(target, self.macro_size()),
-                    14.0,
-                    Stroke::new(2.0, Color32::from_rgb(80, 220, 120)),
-                    egui::StrokeKind::Inside,
-                );
+                painter.rect_stroke(Rect::from_min_size(target, self.macro_size()), 14.0, Stroke::new(2.0, palette.accent), egui::StrokeKind::Inside);
             }
         }
         // The hinge line in the laptop layout, so the fold reads as the boundary it is.
@@ -2526,7 +2518,7 @@ impl Touchpad {
         // The cursor: a white halo under the accent ring, so it reads on any model colour,
         // with the latched modifiers named beside it.
         if let Some(cursor) = self.cursor {
-            let accent = ctx.global_style().visuals.selection.stroke.color;
+            let accent = palette.accent;
             painter.circle_stroke(cursor, 15.0, Stroke::new(3.5, palette.text));
             painter.circle_stroke(cursor, 14.0, Stroke::new(2.0, accent));
             for (from, to) in [
@@ -2610,10 +2602,11 @@ impl Touchpad {
         let size = Vec2::splat(160.0);
         let centre = magnifier_centre(cursor, screen, self.toolbar_bottom);
         let bubble = Rect::from_center_size(centre, size);
-        painter.rect_filled(bubble, 18.0, Color32::from_rgba_unmultiplied(16, 20, 28, 235));
+        let palette = self.palette(ctx);
+        painter.rect_filled(bubble, 18.0, palette.fill);
         painter.image(texture.id(), bubble.shrink(3.0), Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
-        painter.rect_stroke(bubble, 18.0, Stroke::new(2.0, Color32::from_white_alpha(200)), egui::StrokeKind::Inside);
-        let accent = ctx.global_style().visuals.selection.stroke.color;
+        painter.rect_stroke(bubble, 18.0, Stroke::new(2.0, palette.accent), egui::StrokeKind::Inside);
+        let accent = palette.accent;
         painter.line_segment([centre - Vec2::new(10.0, 0.0), centre + Vec2::new(10.0, 0.0)], Stroke::new(1.5, accent));
         painter.line_segment([centre - Vec2::new(0.0, 10.0), centre + Vec2::new(0.0, 10.0)], Stroke::new(1.5, accent));
     }
@@ -2681,11 +2674,11 @@ impl Touchpad {
                 points.push(pie.centre + Vec2::angled(angle) * PIE_R);
             }
             let lit = pie.selected == Some(index);
-            // MULTI lit purple while multi-select is on, accent while pointed at.
+            // MULTI wears the theme accent while multi-select is on.
             let fill = if lit {
                 accent
             } else if *action == PieAction::Multi && self.multi {
-                Color32::from_rgb(124, 92, 246)
+                accent
             } else {
                 palette.fill
             };
@@ -2704,7 +2697,7 @@ impl Touchpad {
         painter.text(pie.centre, egui::Align2::CENTER_CENTER, "SEARCH", egui::FontId::proportional(11.0), palette.text);
     }
 
-    /// The PAD toggle: a miniature of the pad island, with a green light while on.
+    /// The PAD toggle: a miniature of the pad island, with an accent light while on.
     fn draw_toggle(&self, painter: &egui::Painter, ctx: &egui::Context, screen: Rect) {
         let palette = self.palette(ctx);
         let rect = self.toggle_rect(screen);
@@ -2724,7 +2717,7 @@ impl Touchpad {
         painter.circle_filled(ring, 1.8, palette.text);
         painter.text(rect.center() + Vec2::new(4.0, 0.0), egui::Align2::LEFT_CENTER, "PAD", egui::FontId::proportional(14.0), palette.text);
         if self.enabled {
-            painter.circle_filled(rect.right_top() + Vec2::new(-10.0, 10.0), 4.0, Color32::from_rgb(80, 220, 120));
+            painter.circle_filled(rect.right_top() + Vec2::new(-10.0, 10.0), 4.0, palette.accent);
         }
     }
 }
